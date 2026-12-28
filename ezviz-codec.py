@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""EZVIZ Codec 2.1 | H3c e H8c | Linux x86-64
-Altere o codec ou o bitrate de vídeo em kbps, mantendo os outros parâmetros.
+"""EZVIZ Codec 2.2 | H3c e H8c | Linux x86-64
+Altere codec, bitrate, FPS ou GOP, mantendo os demais parâmetros de vídeo.
 Escolha um fluxo por vez. Sem --aplicar ou --voltar, nenhuma alteração é enviada.
 Usa Python 3.10+, ffprobe 7+, ONVIF, RTSP e o HCNetSDK oficial da Hikvision.
 A senha local é solicitada pelo terminal. Não são usadas credenciais da nuvem.
@@ -29,6 +29,7 @@ import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import IntEnum
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -412,6 +413,14 @@ class Flow(IntEnum):
         return getattr(Config, self.attr).offset + Stream.dwVideoBitrate.offset
 
     @property
+    def fps_field(self):
+        return getattr(Config, self.attr).offset + Stream.dwVideoFrameRate.offset
+
+    @property
+    def gop_field(self):
+        return getattr(Config, self.attr).offset + Stream.wIntervalFrameI.offset
+
+    @property
     def other(self):
         return Flow(1 - self)
 
@@ -427,7 +436,11 @@ def validate_layout():
         Flow.SECUNDARIO.field,
         Flow.PRINCIPAL.rate_field,
         Flow.SECUNDARIO.rate_field,
-    ) != (28, 116, 20, 104, 8, 92):
+        Flow.PRINCIPAL.fps_field,
+        Flow.SECUNDARIO.fps_field,
+        Flow.PRINCIPAL.gop_field,
+        Flow.SECUNDARIO.gop_field,
+    ) != (28, 116, 20, 104, 8, 92, 12, 96, 16, 100):
         raise Falha("Estrutura do SDK incompatível nesta arquitetura.")
 
 
@@ -599,6 +612,44 @@ def read_rate(raw, flow):
     return Bitrate(D.from_buffer_copy(raw, flow.rate_field).value)
 
 
+class Timing(NamedTuple):
+    """Valores brutos do SDK. None mantém o campo exatamente como foi lido."""
+
+    fps: int | None = None
+    gop: int | None = None
+
+    def fields(self):
+        return tuple(
+            (name, value)
+            for name, value in (("dwVideoFrameRate", self.fps), ("wIntervalFrameI", self.gop))
+            if value is not None
+        )
+
+    def differences(self, block):
+        return Timing(
+            self.fps if self.fps != block.dwVideoFrameRate else None,
+            self.gop if self.gop != block.wIntervalFrameI else None,
+        )
+
+    def names(self):
+        return [name for name, value in self._asdict().items() if value is not None]
+
+    def valid(self):
+        return (
+            bool(self.fields())
+            and (self.fps is None or self.fps == AUTO_FPS or 0 <= self.fps < len(FPS))
+            and (self.gop is None or self.gop == AUTO_GOP or 1 <= self.gop <= 0xFFFD)
+        )
+
+    def confirmation(self):
+        values = []
+        if self.fps is not None:
+            values.append(fps_label(self.fps))
+        if self.gop is not None:
+            values.append(gop_label(self.gop))
+        return "/".join(values)
+
+
 def check_change(before, after, flow, target):
     validate_layout()
     if (
@@ -609,20 +660,44 @@ def check_change(before, after, flow, target):
         or before[flow.field] not in CODECS
     ):
         raise Falha("Bloco de configuração ou fluxo inválido.")
-    if isinstance(target, Bitrate):
-        pos, width = flow.rate_field, C.sizeof(D)
-        old = read_rate(before, flow)
+    expected = bytearray(before)
+    if isinstance(target, Timing):
+        valid = target.valid()
+        old = flow.block(Config.from_buffer_copy(before))
+        valid = valid and target.differences(old) == target
+        if valid:
+            if target.fps is not None:
+                D.from_buffer(expected, flow.fps_field).value = target.fps
+            if target.gop is not None:
+                W.from_buffer(expected, flow.gop_field).value = target.gop
+    elif isinstance(target, Bitrate):
+        old_rate = read_rate(before, flow)
         valid = (
-            target.value is not None
-            and old.value is not None
-            and old.value != target.value
-            and read_rate(after, flow) == target
+            target.value is not None and old_rate.value is not None and old_rate.value != target.value
         )
+        if valid:
+            D.from_buffer(expected, flow.rate_field).value = target.raw
     else:
-        pos, width = flow.field, 1
-        valid = target in CODECS and before[pos] != target and after[pos] == target
-    if not valid or before[:pos] != after[:pos] or before[pos + width :] != after[pos + width :]:
-        raise Falha("Alteração bloqueada. Só o campo selecionado pode mudar.")
+        valid = target in CODECS and before[flow.field] != target
+        if valid:
+            expected[flow.field] = target
+    if not valid or after != expected:
+        raise Falha("Alteração bloqueada. Apenas os campos solicitados do fluxo escolhido podem mudar.")
+
+
+AUTO_FPS, AUTO_GOP = 0xFFFFFFFE, 0xFFFE
+
+
+def fps_label(code):
+    if code == 0:
+        return "FULL"
+    if code == AUTO_FPS:
+        return "AUTO"
+    return str(FPS[code]) if 0 < code < len(FPS) else f"desconhecido (código SDK {code})"
+
+
+def gop_label(value):
+    return "AUTO" if value == AUTO_GOP else str(value)
 
 
 FPS = (
@@ -731,7 +806,7 @@ def parse_caps(data):
                 if int(idx) in choices and dimension != choices[int(idx)]:
                     raise Falha("Dois tamanhos para a mesma resolução do SDK.")
                 choices[int(idx)] = dimension
-        result.append((supported, choices, sdk_rate_nodes(item)))
+        result.append((supported, choices, sdk_rate_nodes(item), sdk_timing_nodes(item)))
     return tuple(result)
 
 
@@ -794,11 +869,10 @@ def sdk_rate_nodes(item):
     return rate_nodes(item, "VideoBitrate"), rates
 
 
-def onvif_limits(camera, flow, block, sizes, effective):
+def encoder_options(camera, flow, block, sizes, effective, ns, profile):
     """Consulta vinculada ao perfil e ao encoder atuais. Nenhuma escrita ONVIF."""
-    token, dims, encoder, _ = camera.profiles[flow]
+    token, dims, encoder, _ = profile
     fields = [("ConfigurationToken", encoder), ("ProfileToken", token)]
-    ns = camera.media
     name = "H264" if block.byVideoEncType == H264 else "H265"
     allowed_names = {name, "AVC" if name == "H264" else "HEVC"}
     accepted = {dims, effective, sizes[block.byResolution]}
@@ -821,25 +895,200 @@ def onvif_limits(camera, flow, block, sizes, effective):
                 for prefix in ("{*}Options/", "{*}Options/{*}Extension/")
                 for opt in response.findall(prefix + "{*}" + name)
             ]
-        nodes = []
+        matching = []
         for opt in options:
             resolutions = {
                 (val(dim, "Width"), val(dim, "Height")) for dim in opt.findall("{*}ResolutionsAvailable")
             }
             if resolutions and not any((str(w), str(h)) in resolutions for w, h in accepted):
                 continue
-            nodes.extend(rate_nodes(opt, "BitrateRange"))
+            matching.append(opt)
+        if matching:
+            yield matching
+
+
+def onvif_limits(camera, flow, block, sizes, effective):
+    name = codec_name(block.byVideoEncType)
+    for options in encoder_options(
+        camera, flow, block, sizes, effective, camera.media, camera.profiles[flow]
+    ):
+        nodes = [row for opt in options for row in rate_nodes(opt, "BitrateRange")]
         if nodes:
             return parse_limits(nodes)
     raise Falha(f"SDK e ONVIF não informaram limites de bitrate para {name} no fluxo {flow.label}.")
 
 
 def rate_limits(camera, flow, block, caps, effective):
-    _, sizes, (general, specific) = caps[flow]
+    _, sizes, (general, specific) = caps[flow][:3]
     nodes = general + specific.get(block.byResolution, ())
     if nodes:
         return "SDK", parse_limits(nodes)
     return "ONVIF", onvif_limits(camera, flow, block, sizes, effective)
+
+
+class TimingLimits(NamedTuple):
+    fps: tuple | None = None
+    gop: tuple | None = None
+
+    def combine(self, other):
+        fps = self.fps if other.fps is None else other.fps
+        if self.fps is not None and other.fps is not None:
+            fps = tuple(sorted(set(self.fps) & set(other.fps)))
+        gop = self.gop if other.gop is None else other.gop
+        if self.gop is not None and other.gop is not None:
+            gop = max(self.gop[0], other.gop[0]), min(self.gop[1], other.gop[1])
+        return TimingLimits(fps, gop)
+
+    def display(self, flow):
+        fps = ", ".join(map(str, self.fps)) if self.fps else "sem valores numéricos confirmados"
+        gop = (
+            f"{self.gop[0]} a {self.gop[1]} quadros"
+            if self.gop and self.gop[0] <= self.gop[1]
+            else "sem faixa confirmada"
+        )
+        print(f"Opções do {flow.label} | FPS {fps} | GOP {gop}")
+
+    def validate(self, target, restoring):
+        if target.fps is not None:
+            if target.fps in (0, AUTO_FPS):
+                if not restoring:
+                    raise Falha("Modo especial de FPS permitido somente na restauração.")
+            elif not self.fps or FPS[target.fps] not in self.fps:
+                raise Falha(f"FPS {fps_label(target.fps)} sem suporte confirmado para este fluxo.")
+        if target.gop is not None:
+            if target.gop == AUTO_GOP and restoring:
+                return
+            if not self.gop or not self.gop[0] <= target.gop <= self.gop[1]:
+                raise Falha(f"GOP {target.gop} sem suporte confirmado para este fluxo.")
+
+
+def sdk_timing_nodes(root):
+    def nodes(item):
+        # Em alguns firmwares existem listas distintas de FPS para PAL e NTSC.
+        rates = tuple(
+            (child.tag.split("}")[-1], val(child, "Range"))
+            for child in item
+            if child.tag.split("}")[-1].startswith("VideoFrameRate") and val(child, "Range")
+        )
+        gop = tuple(
+            (val(child, "Min"), val(child, "Max"))
+            for child in item.findall("{*}IntervalFrameI")
+            if val(child, "Min") or val(child, "Max")
+        )
+        return rates, gop
+
+    return (
+        nodes(root),
+        tuple(
+            (int(val(e, "Index")), nodes(e))
+            for e in root.findall("{*}VideoResolutionList/{*}VideoResolutionEntry")
+            if val(e, "Index").isdecimal()
+        ),
+    )
+
+
+def int_range(pair):
+    if len(pair) != 2 or not all(re.fullmatch(r"[0-9]{1,9}", s) for s in pair):
+        raise Falha("Faixa numérica de FPS ou GOP inválida.")
+    lo, hi = map(int, pair)
+    if hi < lo or hi < 1:
+        raise Falha("Intervalo de FPS ou GOP inconsistente.")
+    return max(1, lo), hi
+
+
+def sdk_timing(caps, flow, block, has_onvif_rates):
+    if len(caps[flow]) < 4:
+        return TimingLimits()
+    general, entries = caps[flow][3]
+    result = TimingLimits()
+    for rates, intervals in [general] + [opts for res, opts in entries if res == block.byResolution]:
+        sets = []
+        for _, text in rates:
+            if not re.fullmatch(r"\d{1,3}(?:\s*,\s*\d{1,3})*", text):
+                raise Falha("Lista de FPS do SDK inválida.")
+            codes = set(map(int, text.split(",")))
+            sets.append({FPS[c] for c in codes if 0 < c < len(FPS)})
+        if sets:
+            # ONVIF filtra as variantes pelo perfil em uso. Sem ele, aceitar só valores comuns.
+            allowed = set.union(*sets) if has_onvif_rates else set.intersection(*sets)
+            result = result.combine(TimingLimits(fps=tuple(sorted(allowed))))
+        for interval in intervals:
+            result = result.combine(TimingLimits(gop=int_range(interval)))
+    return result
+
+
+def onvif_timing(options):
+    result = TimingLimits()
+    for opt in options:
+        rates = opt.get("FrameRatesSupported") or val(opt, "FrameRatesSupported")
+        if rates:
+            try:
+                supported = {float(value) for value in rates.split()}
+            except ValueError:
+                raise Falha("Lista de FPS do ONVIF inválida.") from None
+            result = result.combine(TimingLimits(fps=tuple(sorted(set(FPS[1:]) & supported))))
+        for r in opt.findall("{*}FrameRateRange"):
+            lo, hi = int_range((val(r, "Min"), val(r, "Max")))
+            result = result.combine(TimingLimits(fps=tuple(sorted(v for v in FPS[1:] if lo <= v <= hi))))
+        if opt.get("GovLengthRange"):
+            result = result.combine(TimingLimits(gop=int_range(opt.get("GovLengthRange").split())))
+        for r in opt.findall("{*}GovLengthRange"):
+            pair = (val(r, "Min"), val(r, "Max")) if len(r) else (r.text or "").split()
+            result = result.combine(TimingLimits(gop=int_range(pair)))
+    return result
+
+
+def timing_limits(camera, flow, block, caps, effective):
+    sizes = caps[flow][1]
+    result = TimingLimits()
+    for ns in dict.fromkeys((camera.media, M2, M1)):
+        if ns not in camera.urls:
+            continue
+        profile = camera.profiles[flow]
+        try:
+            if ns != camera.media:
+                other = camera.video_profiles(ns)[flow]
+                if (other[0], other[2]) != (profile[0], profile[2]) or other[1] not in (
+                    sizes[block.byResolution],
+                    effective,
+                ):
+                    continue
+                profile = other
+            options = next(encoder_options(camera, flow, block, sizes, effective, ns, profile), None)
+        except Falha as exc:
+            if "acesso negado" in str(exc):
+                raise
+            continue
+        if options:
+            limits = onvif_timing(options)
+            # O segundo serviço só completa informações ausentes no primeiro.
+            result = TimingLimits(
+                result.fps if result.fps is not None else limits.fps,
+                result.gop if result.gop is not None else limits.gop,
+            )
+        if result.fps is not None and result.gop is not None:
+            break
+    return result.combine(sdk_timing(caps, flow, block, result.fps is not None))
+
+
+def before_timing(block, keys):
+    return Timing(
+        block.dwVideoFrameRate if "fps" in keys else None,
+        block.wIntervalFrameI if "gop" in keys else None,
+    )
+
+
+def describe_timing(flow, block, target):
+    if target.fps is not None:
+        print(f"FPS | {fps_label(block.dwVideoFrameRate)} → {fps_label(target.fps)}")
+    if target.gop is not None:
+        print(f"GOP | {gop_label(block.wIntervalFrameI)} → {gop_label(target.gop)} quadros")
+    fps = target.fps if target.fps is not None else block.dwVideoFrameRate
+    gop = target.gop if target.gop is not None else block.wIntervalFrameI
+    if 0 < fps < len(FPS) and 1 <= gop <= 0xFFFD:
+        print(f"Intervalo nominal entre quadros I após a troca | {gop / FPS[fps]:.3g} s")
+    print("Alterar somente", ", ".join(f"{flow.attr}.{name}" for name, _ in target.fields()))
+    print("Manter os demais campos, incluindo codec, resolução, bitrate e áudio.")
 
 
 def show_rates(camera, before, caps, original):
@@ -851,6 +1100,12 @@ def show_rates(camera, before, caps, original):
             print(f"Opções de bitrate do {flow.label} | {source} | {limits}")
         except Falha as exc:
             print(f"Opções de bitrate do {flow.label} indisponíveis. {exc}")
+            if "acesso negado" in str(exc):
+                break
+        try:
+            timing_limits(camera, flow, block, caps, original[flow][1]).display(flow)
+        except Falha as exc:
+            print(f"Opções de FPS e GOP do {flow.label} indisponíveis. {exc}")
             if "acesso negado" in str(exc):
                 break
 
@@ -888,14 +1143,10 @@ def describe(raw):
     c = Config.from_buffer_copy(raw)
     for title, s in (("principal", c.struNormHighRecordPara), ("secundário", c.struNetPara)):
         code, res, fps, rate, gop, smart = params(s)
-        fps_text = (
-            f"{fps} fps"
-            if fps is not None
-            else f"FPS sem valor numérico (código SDK {s.dwVideoFrameRate})"
-        )
+        fps_text = f"{fps_label(s.dwVideoFrameRate)} fps"
         print(
             f"SDK {title} | {codec_name(code)} | resolução nº {res} | {fps_text} | "
-            f"{rate or '?'} kbps ({mode_name(s)}) | GOP {gop} | SmartCodec={smart}"
+            f"{rate or '?'} kbps ({mode_name(s)}) | GOP {gop_label(gop)} | SmartCodec={smart}"
         )
 
 
@@ -939,7 +1190,10 @@ def proposal(before, flow, target, camera, caps):
     if block.bySmartCodec != 0 or block.byDepthMapEnable == 1:
         raise Falha(f"Verifique o SmartCodec e o modo de profundidade do fluxo {flow.label}.")
     # Manter o conteúdo binário do GET, inclusive códigos de FPS desconhecidos.
-    if isinstance(target, Bitrate):
+    if isinstance(target, Timing):
+        for name, value in target.fields():
+            setattr(block, name, value)
+    elif isinstance(target, Bitrate):
         if block.byBitrateType not in (0, 1):
             raise Falha("O SDK não identificou o modo de bitrate como VBR ou CBR.")
         block.dwVideoBitrate = target.raw
@@ -952,7 +1206,7 @@ def proposal(before, flow, target, camera, caps):
     return after
 
 
-def backup(camera, raw, folder, flow, is_rate=False):
+def backup(camera, raw, folder, flow, is_rate=False, timing=None):
     record = {
         "versao": 2,
         "modelo": camera.model,
@@ -963,7 +1217,9 @@ def backup(camera, raw, folder, flow, is_rate=False):
         "config_hex": raw.hex(),
         "id_camera": camera.identity,
     }
-    if is_rate:
+    if timing:
+        record.update(versao=4, parametros=timing.names())
+    elif is_rate:
         record.update(versao=3, parametro="bitrate")
     fd, name = tempfile.mkstemp(
         prefix=f"ezviz-{camera.ip}-{flow.key}-antes-", suffix=".json", dir=folder
@@ -977,7 +1233,7 @@ def backup(camera, raw, folder, flow, is_rate=False):
 
 
 def restore_choice(camera, path, before):
-    """Restaurar um único parâmetro. O SET sempre parte do GET atual."""
+    """Restaurar apenas os parâmetros selecionados. O SET sempre parte do GET atual."""
     try:
         if not path.is_file() or path.stat().st_size > 4096:
             raise Falha("Backup não encontrado ou de tamanho inesperado.")
@@ -997,7 +1253,14 @@ def restore_choice(camera, path, before):
     ):
         raise Falha("O backup não corresponde à câmera, firmware, IP ou canal.")
     is_rate = data.get("versao") == 3 and data.get("parametro") == "bitrate"
-    if is_rate or (data.get("versao") == 2 and "parametro" not in data):
+    is_timing = (
+        data.get("versao") == 4
+        and data.get("parametros") in (["fps"], ["gop"], ["fps", "gop"])
+        and "parametro" not in data
+    )
+    if is_timing or (
+        "parametros" not in data and (is_rate or (data.get("versao") == 2 and "parametro" not in data))
+    ):
         if data.get("id_camera") != camera.identity:
             raise Falha("Identificação da câmera diferente da registrada no backup.")
         key = data.get("fluxo")
@@ -1014,6 +1277,16 @@ def restore_choice(camera, path, before):
     flow = next((f for f in Flow if f.key == key), None)
     if flow is None or old[flow.field] not in CODECS:
         raise Falha("Fluxo ou codec inválido no backup.")
+    if is_timing:
+        target = before_timing(flow.block(Config.from_buffer_copy(old)), data["parametros"])
+        if not target.valid() or other_changes(before, old, flow, timing=target):
+            raise Falha(
+                "Backup inválido ou outros parâmetros mudaram desde a cópia. Verifique com --consultar."
+            )
+        print(
+            f"Backup reconhecido. Restaurar {', '.join(target.names()).upper()} do fluxo {flow.label}."
+        )
+        return flow, target
     if is_rate:
         rate = read_rate(old, flow)
         if rate.value is None:
@@ -1035,8 +1308,13 @@ def restore_choice(camera, path, before):
     return flow, old[flow.field]
 
 
-def other_changes(current, expected, flow, is_rate=False):
-    selected = flow.rate_field if is_rate else flow.field
+def other_changes(current, expected, flow, is_rate=False, timing=None):
+    selected = {flow.rate_field if is_rate else flow.field}
+    if timing:
+        selected = {
+            getattr(Config, flow.attr).offset + getattr(Stream, name).offset
+            for name, _ in timing.fields()
+        }
     changes = []
     if current[:4] != expected[:4]:
         changes.append("dwSize")
@@ -1049,12 +1327,12 @@ def other_changes(current, expected, flow, is_rate=False):
         for name, kind in Stream._fields_:
             pos = desc.offset + getattr(Stream, name).offset
             end = pos + C.sizeof(kind)
-            if pos != selected and current[pos:end] != expected[pos:end]:
+            if pos not in selected and current[pos:end] != expected[pos:end]:
                 changes.append(f"{title}.{name}")
     return changes
 
 
-def verify(sdk, camera, before, after, original, flow, err, is_rate=False):
+def verify(sdk, camera, before, after, original, flow, err, is_rate=False, timing=None):
     target = after[flow.field]
     expected = list(original)
     expected[flow] = (target, original[flow][1])
@@ -1069,7 +1347,7 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False):
             print(exc)
         streams = camera.streams()
         if current is not None:
-            extra = other_changes(current, after, flow, is_rate)
+            extra = other_changes(current, after, flow, is_rate, timing)
             if extra:
                 print("A câmera alterou outros campos do SDK. Confira", ", ".join(extra))
                 break
@@ -1082,7 +1360,14 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False):
         if streams[flow] and streams[flow][1] != original[flow][1]:
             print(f"Atenção! A resolução efetiva do fluxo {flow.label} mudou.")
             break
-        if is_rate:
+        if timing:
+            if current == after and streams == original:
+                print(f"Ajuste confirmado no SDK | {flow.label} | {' e '.join(timing.names()).upper()}")
+                print(
+                    "Demais campos do SDK preservados. Codecs e resoluções dos dois fluxos RTSP mantidos."
+                )
+                return 0
+        elif is_rate:
             # O firmware pode trocar um índice pelo DWORD personalizado equivalente.
             if (
                 current is not None
@@ -1102,7 +1387,7 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False):
                 f"Fluxo {flow.other.label} mantido em {video(streams[flow.other])}. Demais campos do SDK preservados."
             )
             return 0
-    if not is_rate and current == after and streams == original:
+    if not is_rate and not timing and current == after and streams == original:
         print("O SDK mostra o novo codec. O RTSP ainda mostra o anterior.")
         print("Se persistir, pode ser necessário reiniciar a câmera em uma janela de manutenção.")
     elif current == before and streams == original and err is not None:
@@ -1131,6 +1416,21 @@ def parse_codec(value):
 def parse_rate(value):
     if not re.fullmatch(r"[0-9]{1,10}", value.strip()) or not 16 <= int(value) <= 0x7FFFFFFD:
         raise argparse.ArgumentTypeError("informe o bitrate em kbps inteiros, por exemplo 768")
+    return int(value)
+
+
+def parse_fps(value):
+    text = value.strip().replace(",", ".")
+    if re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]{1,6})?", text):
+        for code, fps in enumerate(FPS[1:], 1):
+            if Decimal(str(fps)) == Decimal(text):
+                return code
+    raise argparse.ArgumentTypeError("use um FPS numérico compatível com o SDK, por exemplo 10 ou 15")
+
+
+def parse_gop(value):
+    if not re.fullmatch(r"[0-9]{1,5}", value.strip()) or not 1 <= int(value) <= 0xFFFD:
+        raise argparse.ArgumentTypeError("use um GOP inteiro positivo em quadros, por exemplo 20")
     return int(value)
 
 
@@ -1173,19 +1473,53 @@ def operate(sdk, camera, folder, args):
     if flow is None:
         print("Cancelado. Nenhuma gravação.")
         return 0
+    if args.fps is not None or args.gop is not None:
+        target = Timing(args.fps, args.gop)
     if target is None and requested is None:
         print(f"Fluxo {flow.label} | atual {video(original[flow])}")
         target = choose(
-            "Ajuste [1] H.264  [2] H.265  [3] Bitrate  [Enter] sair > ",
+            "Ajuste [1] H.264  [2] H.265  [3] Bitrate  [4] FPS  [5] GOP  [6] FPS e GOP  [Enter] sair > ",
             parse_codec,
-            (*CODECS, "bitrate"),
+            (*CODECS, "bitrate", "fps", "gop", "both"),
         )
         if target is None:
             print("Cancelado. Nenhuma gravação.")
             return 0
 
+    timing = None
     is_rate = requested is not None or target == "bitrate"
-    if is_rate:
+    if isinstance(target, Timing) or target in ("fps", "gop", "both"):
+        block = flow.block(Config.from_buffer_copy(before))
+        options = timing_limits(camera, flow, block, caps, original[flow][1])
+        options.display(flow)
+        if not isinstance(target, Timing):
+            fps = gop = None
+            if target in ("fps", "both"):
+                fps = choose("Novo FPS [Enter] sair > ", parse_fps, ())
+                if fps is None:
+                    print("Cancelado. Nenhuma gravação.")
+                    return 0
+            if target in ("gop", "both"):
+                gop = choose("Novo GOP em quadros [Enter] sair > ", parse_gop, ())
+                if gop is None:
+                    print("Cancelado. Nenhuma gravação.")
+                    return 0
+            target = Timing(fps, gop)
+        answer = target.confirmation()
+        timing = target.differences(block)
+        if not timing.fields():
+            print(f"O fluxo {flow.label} já está com os valores solicitados. Nenhuma gravação.")
+            return 0
+        if not before_timing(block, timing.names()).valid():
+            raise Falha(
+                "Valor atual de FPS ou GOP desconhecido. Não foi possível garantir a restauração do campo escolhido."
+            )
+        options.validate(timing, args.voltar is not None)
+        target = timing
+        after = proposal(before, flow, target, camera, caps)
+        print(f"Proposta para {camera.ip} | {flow.label} | {video(original[flow])}")
+        describe_timing(flow, block, timing)
+    elif is_rate:
         old = read_rate(before, flow)
         if old.value is None:
             raise Falha(
@@ -1244,11 +1578,12 @@ def operate(sdk, camera, folder, args):
         or camera.streams() != original
         or sdk.abilities() != caps
         or (is_rate and rate_limits(camera, flow, block, caps, original[flow][1]) != (source, limits))
+        or (timing and timing_limits(camera, flow, block, caps, original[flow][1]) != options)
         or sdk.read() != before
     ):
         raise Falha("O estado da câmera mudou durante a confirmação. Nenhuma gravação.")
     try:
-        path = backup(camera, before, folder, flow, is_rate)
+        path = backup(camera, before, folder, flow, is_rate, timing)
     except OSError:
         raise Falha("Não foi possível salvar o backup na pasta atual. Nenhuma gravação.") from None
     print(f"Backup antes da troca em {path}", flush=True)
@@ -1258,7 +1593,7 @@ def operate(sdk, camera, folder, args):
         print(f"SetDVRConfig retornou erro {err}. Vou apenas reler.")
     else:
         print("SDK aceitou o pedido. Aguardando a releitura.")
-    return verify(sdk, camera, before, after, original, flow, err, is_rate)
+    return verify(sdk, camera, before, after, original, flow, err, is_rate, timing)
 
 
 def arguments(argv=None):
@@ -1273,11 +1608,15 @@ def arguments(argv=None):
   %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --codec H265 --aplicar
   %(prog)s 192.0.2.20 --sdk hik.zip --fluxo secundario --codec H264 --aplicar
   %(prog)s 192.0.2.10 --sdk hik.zip --fluxo secundario --bitrate 768 --aplicar
+  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --fps 15
+  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo secundario --gop 20 --aplicar
+  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --fps 15 --gop 30 --aplicar
   %(prog)s 192.0.2.10 --sdk hik.zip --voltar copia.json
 
 Com --aplicar, o programa pergunta pelas opções omitidas.
-Para uma prévia, use --fluxo com --codec ou --bitrate, sem --aplicar.
---voltar propõe restaurar apenas o campo e o fluxo indicados na cópia.
+Para uma prévia, use --fluxo e o ajuste escolhido, sem --aplicar.
+--fps e --gop podem ser usados juntos. As demais opções de ajuste são individuais.
+--voltar propõe restaurar apenas os campos do fluxo indicado na cópia.
 A gravação exige confirmação e gera um backup JSON na pasta de execução.
 Não há repetição automática da gravação nem reinicialização da câmera.""",
     )
@@ -1286,7 +1625,7 @@ Não há repetição automática da gravação nem reinicialização da câmera.
         "--versao",
         "--version",
         action="version",
-        version="EZVIZ Codec 2.1",
+        version="EZVIZ Codec 2.2",
         help="exibir a versão e sair",
     )
     parser.add_argument(
@@ -1322,6 +1661,15 @@ Não há repetição automática da gravação nem reinicialização da câmera.
         metavar="KBPS",
         help="bitrate de vídeo em kbps, mantendo VBR ou CBR",
     )
+    parser.add_argument(
+        "--fps", type=parse_fps, metavar="FPS", help="quadros por segundo, mantendo GOP se omitido"
+    )
+    parser.add_argument(
+        "--gop",
+        type=parse_gop,
+        metavar="QUADROS",
+        help="intervalo entre quadros I, mantendo FPS se omitido",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument(
         "--consultar", action="store_true", help="consultar os dois fluxos, sem gravação (padrão)"
@@ -1331,11 +1679,15 @@ Não há repetição automática da gravação nem reinicialização da câmera.
         "--voltar", type=Path, metavar="COPIA.json", help="desfazer a troca a partir do backup"
     )
     args = parser.parse_args(argv)
-    chosen = (args.fluxo is not None, args.codec is not None or args.bitrate is not None)
+    timing = args.fps is not None or args.gop is not None
+    other = args.codec is not None or args.bitrate is not None
+    if timing and other:
+        parser.error("use --fps e/ou --gop separadamente de --codec e --bitrate")
+    chosen = (args.fluxo is not None, timing or other)
     if (args.consultar or args.voltar is not None) and any(chosen):
-        parser.error("--consultar e --voltar não usam --fluxo, --codec ou --bitrate")
+        parser.error("--consultar e --voltar não usam --fluxo nem parâmetros de ajuste")
     if not args.aplicar and any(chosen) and not all(chosen):
-        parser.error("para uma prévia, use --fluxo com --codec ou --bitrate. Para o menu, use --aplicar")
+        parser.error("para uma prévia, use --fluxo com o ajuste escolhido. Para o menu, use --aplicar")
     if args.voltar is not None:
         args.voltar = args.voltar.expanduser().resolve()
     args.sdk = args.sdk.expanduser().resolve()
@@ -1357,7 +1709,7 @@ def main():
     host = str(args.ip)
     orig_dir = Path.cwd()
     mode = "confirmação obrigatória" if args.aplicar or args.voltar else "somente leitura"
-    print(f"EZVIZ Codec 2.1 | H3c e H8c | {mode}", flush=True)
+    print(f"EZVIZ Codec 2.2 | H3c e H8c | {mode}", flush=True)
     with tempfile.TemporaryDirectory(prefix="ezviz-hc-") as temp:
         folder = Path(temp).resolve()
         unpack(args.sdk, folder)

@@ -1,6 +1,6 @@
 # ezviz-codec
 
-Change the **video bitrate** or switch between **H.264 (AVC)** and **H.265 (HEVC)** on the main stream or substream of an EZVIZ H3c or H8c. The camera encodes the video directly. For example, you can increase the bitrate of a low-detail H.264 substream without changing the main stream used for recording.
+Adjust **frame rate (FPS)**, **keyframe interval (GOP)**, **video bitrate** or **codec (H.264 / H.265)** on an EZVIZ H3c or H8c. Choose the main stream or the substream. For example, you can shorten the substream’s keyframe interval while keeping the main stream’s recording settings intact.
 
 The script works over the local network. It uses ONVIF to identify the camera and stream URLs, the Hikvision Device Network SDK to configure the encoder, and `ffprobe` to verify both RTSP streams. It needs no EZVIZ Studio, cloud credentials or third-party Python packages.
 
@@ -37,7 +37,36 @@ SDK="$HOME/Downloads/EN-HCNetSDKV6.1.11.40_build20260922_linux64.zip"
 python ezviz-codec.py "$CAM" --sdk "$SDK" --consultar
 ```
 
-The output shows the model, firmware, codec, bitrate, rate control mode, resolution and other encoder settings for both streams. The explicit `--consultar` option also checks the bitrate options for the active resolutions. If you omit the IP, the script asks for it.
+The output shows the model, firmware, codec, bitrate, rate control mode, resolution and other encoder settings for both streams. The explicit `--consultar` option also checks the available FPS, GOP and bitrate settings for the active resolutions. If you omit the IP, the script asks for it.
+
+### Adjust FPS and GOP
+
+FPS sets the number of frames per second. GOP sets the interval between I-frames **in frames**. Divide GOP by FPS to estimate the interval in seconds. For example, at 10 FPS, GOP 40 corresponds to about four seconds and GOP 20 to about two seconds.
+
+These commands are **previews**. Choose the stream with `--fluxo principal` (main) or `--fluxo secundario` (substream) on either camera. Use settings supported by that stream.
+
+```bash
+# Change only FPS. Keep the existing GOP in frames.
+python ezviz-codec.py "$CAM" --sdk "$SDK" --fluxo principal --fps 15
+
+# Change only GOP. Keep the existing FPS.
+python ezviz-codec.py "$CAM" --sdk "$SDK" --fluxo secundario --gop 20
+
+# Set both together in one request.
+python ezviz-codec.py "$CAM" --sdk "$SDK" --fluxo secundario --fps 15 --gop 30
+```
+
+To apply a change, append `--aplicar` to the chosen command and review the proposed values. For example, to request 15 FPS and a 30-frame GOP, run the following command and type **`15/30`** at the prompt. Press **Enter** to cancel.
+
+```bash
+python ezviz-codec.py "$CAM" --sdk "$SDK" --fluxo secundario --fps 15 --gop 30 --aplicar
+```
+
+Changing FPS alone changes the time between I-frames if the GOP stays fixed. To keep the same nominal time interval, set both values together. For example, 10 FPS with GOP 40 and 15 FPS with GOP 60 both give about four seconds. Actual keyframe spacing can vary with the encoder and scene.
+
+The script checks timing options for the active resolution and codec before sending a change. It uses SDK capabilities and read-only ONVIF Media2 or Media1 options. Values must be representable by the SDK. A missing range for one setting does not prevent changing the other when its limits are available. Check `--consultar` on each camera because supported values can differ.
+
+`FULL` denotes the SDK's full frame rate mode and `AUTO` denotes automatic mode. Neither indicates a measured FPS. The script keeps these modes during unrelated changes and can restore them from a matching backup. An unknown raw FPS code is preserved when changing GOP, bitrate or codec. The script will decline to overwrite an unknown code if it cannot safely restore it.
 
 ### Adjust the video bitrate
 
@@ -73,8 +102,11 @@ The prompts are in Portuguese. The first menu (`Fluxo`) selects the stream. Choo
 | 1 | Set H.264 | `H264` |
 | 2 | Set H.265 | `H265` |
 | 3 | Set the video bitrate | Repeat the requested number in kbps, such as `768` |
+| 4 | Set FPS only | The requested FPS, such as `15` |
+| 5 | Set GOP only | The requested number of frames, such as `20` |
+| 6 | Set FPS and GOP together | Both numbers in `FPS/GOP` order, such as `15/30` |
 
-Each run changes one setting on one stream. If the selected setting is already active, the script skips the write.
+Each run targets one stream. FPS and GOP can be set together. Run codec and bitrate changes separately. If the selected setting is already active, the script skips the write.
 
 ### Preview a codec change
 
@@ -105,19 +137,22 @@ Codec names are case-insensitive. The script also accepts `H.264`, `H.265` and `
 
 ## What the script preserves
 
-The SDK writes a 116-byte compression configuration for channel 1. The script reads that block, copies it and changes exactly one field.
+The SDK writes a 116-byte compression block for channel 1. The script copies the current block and verifies that every byte outside the requested fields is identical. The SDK uses `struNormHighRecordPara` for the main stream and `struNetPara` for the substream.
 
-| Stream | Codec field (1 byte) | Video bitrate field (4 bytes) |
+| Setting | SDK field inside the selected stream | Field size |
 | --- | --- | --- |
-| Main | `struNormHighRecordPara.byVideoEncType` | `struNormHighRecordPara.dwVideoBitrate` |
-| Substream | `struNetPara.byVideoEncType` | `struNetPara.dwVideoBitrate` |
+| Codec | `byVideoEncType` | 1 byte |
+| Video bitrate | `dwVideoBitrate` | 4 bytes |
+| Frame rate | `dwVideoFrameRate` | 4 bytes |
+| GOP | `wIntervalFrameI` | 2 bytes |
 
-The script checks that every byte outside the selected field matches the camera's original configuration. A bitrate change preserves the codec. A codec change preserves the configured bitrate. Both operations preserve the other stream, VBR or CBR mode, image quality setting, resolution, frame rate, GOP, audio, recording-event settings and reserved bytes in the request. Even an unrecognized FPS code is preserved verbatim.
+Changing FPS or GOP preserves codec, bitrate, VBR or CBR mode, image quality setting, resolution, audio, event recording settings, reserved bytes and the entire other stream. Only the requested fields that differ from the current configuration are written to the copy.
 
 After confirmation, the script rechecks the profiles, RTSP streams, capabilities and current SDK block. If the state changed, the script cancels. Otherwise it saves a backup and sends **one** write. It never retries a write or reboots the camera automatically.
 
 The script then reads the SDK configuration and probes both RTSP streams again. A successful change requires all other SDK fields and both effective resolutions to remain unchanged.
 
+- **FPS and GOP** — `Ajuste confirmado no SDK` means the entire SDK block matches the proposed settings. The RTSP check confirms that both streams kept their codecs and dimensions. It does not measure actual frame cadence or count frames between keyframes.
 - **Bitrate** — `Bitrate confirmado no SDK` means the camera reports the requested kbps and both RTSP codecs are unchanged. Firmware may translate between a preset and an equivalent custom value. The RTSP check verifies codecs and dimensions. It does not measure network throughput.
 - **Codec** — `Troca confirmada no SDK e no RTSP` means both the SDK and the selected RTSP stream report the new codec, and the other stream kept its codec.
 
@@ -129,9 +164,9 @@ Each write creates a private JSON file in the directory from which you launched 
 python ezviz-codec.py "$CAM" --sdk "$SDK" --voltar ./ezviz-192.0.2.10-secundario-antes-EXAMPLE.json
 ```
 
-Restore reads the previous value of the field recorded in the backup and applies it to a fresh copy of the camera configuration. A bitrate backup restores only the bitrate. A codec backup restores only the codec. Confirm the proposed value to create another backup and send one write.
+Restore reads only the settings identified by the backup and applies them to a fresh copy of the camera configuration. A combined FPS and GOP change restores both if both changed. Follow the prompt for the exact confirmation text, including `FULL` or `AUTO` when applicable. A bitrate backup restores only the bitrate. A codec backup restores only the codec. Confirm the proposed value to create another backup and send one write.
 
-Restore checks the IP, model, firmware, channel and camera identifier when available. For a bitrate restore, all bytes outside the selected bitrate must still match the backup. For a codec restore, a later codec change on the other stream is allowed. If other settings have changed, review them with `--consultar` and select the desired value directly. Backups from version 2.0 and the original model-specific scripts restore codecs. Legacy backups without a stream label belong to the substream.
+Restore checks the IP, model, firmware, channel and camera identifier when available. For bitrate, FPS and GOP restores, all bytes outside the selected fields must still match the backup. For a codec restore, a later codec change on the other stream is allowed. If other settings have changed, review them with `--consultar` and select the desired value directly. Backups from version 2.1 are supported. Backups from version 2.0 and the original model-specific scripts restore codecs. Legacy backups without a stream label belong to the substream.
 
 Keep backups private. They contain network and device metadata and the compression block, but no password. The included `.gitignore` excludes generated backups, SDK archives and native libraries.
 
@@ -145,23 +180,25 @@ Keep backups private. They contain network and device metadata and the compressi
 | `--fluxo principal\|secundario` | Select the stream |
 | `--codec H264\|H265` | Select the target codec |
 | `--bitrate KBPS` | Set the video bitrate in whole kbps and keep the current rate control mode |
+| `--fps FPS` | Set the frame rate in frames per second |
+| `--gop FRAMES` | Set the I-frame interval in frames |
 | `--aplicar` | Prompt for any missing choices, then ask for confirmation |
 | `--voltar FILE.json` | Restore the saved setting from a matching backup after confirmation |
 | `--ajuda`, `--help` | Show help |
 | `--versao`, `--version` | Show the version |
 
-Choose at most one of `--consultar`, `--aplicar` and `--voltar`. Use `--consultar` and `--voltar` without stream or setting options. For a preview, supply `--fluxo` with either `--codec` or `--bitrate`. Running with just the camera IP and `--sdk` performs a basic read-only check.
+Choose at most one of `--consultar`, `--aplicar` and `--voltar`. Use `--consultar` and `--voltar` without stream or setting options. For a preview, supply `--fluxo` with `--codec`, `--bitrate`, `--fps`, `--gop` or the pair `--fps` and `--gop`. Running with just the camera IP and `--sdk` performs a basic read-only check.
 
 ## Device observations and testing
 
-The earlier model-specific scripts were used successfully on the following cameras with the Linux64 SDK 6.1.11.40. The unified script (v2.1), including bitrate changes and restores, was tested with simulated devices. Hardware confirmation of bitrate changes is pending. Other firmware revisions may expose different capabilities.
+The earlier model-specific scripts were used successfully on the following cameras with the Linux64 SDK 6.1.11.40. The unified script (v2.2) was tested with simulated devices. Bitrate, FPS and GOP changes still need verification on physical cameras. Other firmware revisions may expose different capabilities.
 
 | Model | Firmware | Changes confirmed on hardware with earlier scripts |
 | --- | --- | --- |
 | CS-H3c-R100-1K2WFL | V5.3.8 build 251021 | Main stream and substream from H.265 to H.264 |
 | CS-H8c-R100-1K2WKFL-BR | V5.3.8 build 230920 | Substream from H.265 to H.264 |
 
-On these cameras, SDK resolution index 3 indicated 704×480 while RTSP delivered 768×432. ONVIF reported 768×432 on the H3c and 704×480 on the H8c. The script recognizes these combinations and keeps the original resolution index. The H8c reported an H.264 substream range of 256 to 768 kbps via ONVIF. Check the values reported by your own camera.
+On these cameras, SDK resolution index 3 indicated 704×480 while RTSP delivered 768×432. ONVIF reported 768×432 on the H3c and 704×480 on the H8c. The script recognizes these combinations and keeps the original resolution index. The H8c reported H.264 substream options including 10 and 15 FPS, GOP 1–400 and 256–768 kbps via ONVIF. Check the values reported by your own camera.
 
 ## Troubleshooting
 
@@ -171,6 +208,7 @@ On these cameras, SDK resolution index 3 indicated 704×480 while RTSP delivered
 | Login or connection fails | Check the local camera password, local services, network access and device clock. Avoid repeated login attempts. |
 | RTSP cannot be verified | Check `ffprobe -version`, local RTSP access and the camera's simultaneous connection limit. |
 | The requested codec is unavailable | Check the options printed for that specific stream. Capabilities vary by model and firmware. |
+| FPS or GOP options are unavailable | Check the active profile with `--consultar`. If only one parameter has verified options, request it on its own. |
 | Bitrate options are missing or the value is rejected | Run `--consultar` and check the selected stream, current codec, resolution and advertised values. Keep the backup if the SDK refused the request. |
 | The SDK accepts a change but RTSP still shows the previous codec | Wait for the streams to reconnect, then run `--consultar`. If the discrepancy persists, a manual restart during a maintenance window may be necessary. |
 | Additional settings changed or the result is uncertain | Keep the backup and run `--consultar` before attempting another change. The script reports unexpected SDK fields when available. |
