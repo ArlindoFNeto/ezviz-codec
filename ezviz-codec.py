@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""EZVIZ Codec 2.10 | C1C, H3c e H8c | Linux x86-64
-Altere resolução, codec, bitrate, FPS ou GOP, mantendo os demais parâmetros de vídeo.
-Escolha um fluxo por vez. Sem --aplicar ou --voltar, nenhuma alteração é enviada.
-Usa Python 3.10+ e o HCNetSDK da Hikvision. O modo --somente-sdk ajusta apenas GOP.
-Os demais modos usam ffprobe 7+ e RTSP. ONVIF é opcional e somente leitura.
-A senha local é solicitada pelo terminal. Não são usadas credenciais da nuvem.
+"""Inspect and adjust EZVIZ C1C, H3c and H8c cameras on Linux x86-64.
+
+Select one stream at a time. Only --apply and --restore can write to the
+camera, and both require confirmation. Use the local admin password.
 """
 
 import argparse
@@ -26,38 +24,196 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 import urllib.error as ue
 import urllib.request as ur
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
+from copy import copy
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import IntEnum
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
-# Somente identificadores da família inteira. Não confundir C1C com BC1C ou C1HC.
+TITLE = "EZVIZ Codec 2.10"
+ENV_FILE = Path(__file__).resolve().with_name(".env")
+
+
+# Terminal output
+
+
+def styled(text, color):
+    if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+        return text
+    return f"\033[{color}m{text}\033[0m"
+
+
+def heading(text):
+    print("\n" + styled(wrapped(text), "1;36"))
+
+
+def success(text):
+    print("\n" + styled(wrapped(text), "1;32"))
+
+
+def warn(text):
+    print(styled("Warning", "1;33"), " | ", wrapped(text, indent=12))
+
+
+def wrapped(text, indent=0):
+    """Indent continuation lines without counting color codes as visible cells."""
+    width = max(2, shutil.get_terminal_size().columns - indent)
+    if text_width(text) > width and "  |  " in text:
+        text = text.replace("  |  ", "\n", 1)
+    return ("\n" + " " * indent).join(part.rstrip() for part in wrap_cell(text, width))
+
+
+def note(text):
+    print("  " + wrapped(text, indent=2))
+
+
+def char_width(char):
+    """Count terminal cells, including wide glyphs and combining accents."""
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def text_width(text):
+    return len(text) if text.isascii() else sum(map(char_width, text))
+
+
+def wrap_cell(text, width):
+    """Wrap a plain-text cell at word boundaries, splitting long words only if needed."""
+    if "\n" in text:
+        for line in text.split("\n"):
+            yield from wrap_cell(line, width)
+        return
+    if text_width(text) <= width:
+        yield text
+        return
+    start = used = 0
+    space = -1
+    for i, char in enumerate(text):
+        if char == " ":
+            space = i
+        used += char_width(char)
+        if used > width:
+            end = space if space > start else i
+            yield text[start:end]
+            start = end + 1 if end == space else end
+            used = text_width(text[start : i + 1])
+    yield text[start:]
+
+
+def menu_key(key, count):
+    # Pad the key before applying color so escape codes never affect the columns.
+    return styled(f"[{key:>{len(str(count))}}]", "1;36")
+
+
+def table(rows, *, numbered=False, gap="  |  ", widths=None, keep_last=False):
+    """Align the columns across a group of rows, wrapping within each column."""
+    rows = [tuple(map(str, row)) for row in rows]
+    if not rows:
+        return
+    key_width = len(str(len(rows))) + 4 if numbered else 0
+    if widths is None:
+        columns = shutil.get_terminal_size().columns
+        if columns < 70:
+            gap = " | "
+        widths = [
+            max(text_width(line) for cell in column for line in cell.split("\n"))
+            for column in zip(*rows, strict=True)
+        ]
+        available = columns - 2 - key_width - len(gap) * (len(widths) - 1)
+        # Reserve atomic values such as IPv4 addresses, then fit short columns first.
+        order = sorted(range(len(widths)), key=widths.__getitem__)
+        if keep_last:
+            order.remove(len(widths) - 1)
+            available -= widths[-1]
+        for n, i in enumerate(order):
+            widths[i] = min(widths[i], max(2, available // (len(order) - n)))
+            available -= widths[i]
+
+    for number, row in enumerate(rows, 1):
+        prefix = menu_key(number, len(rows)) + "  " if numbered else ""
+        cells = [wrap_cell(value, width) for value, width in zip(row, widths, strict=True)]
+        for line in zip_longest(*cells, fillvalue=""):
+            padded = [value + " " * (width - text_width(value)) for value, width in zip(line, widths)]
+            print(("  " + prefix + gap.join(padded)).rstrip())
+            prefix = " " * key_width
+
+
+def detail(label, value):
+    """Keep values and continuation lines at the same indent across sections."""
+    available = shutil.get_terminal_size().columns - 4
+    width = min(20, max(2, available // 2))
+    table([(label, value)], gap="  ", widths=(width, max(2, available - width)))
+
+
+def changes(*rows):
+    """Align the current values, arrows and proposed values."""
+    width = max(text_width(str(before)) for _, before, _ in rows)
+    for label, before, after in rows:
+        detail(label, f"{str(before):<{width}} → {after}")
+
+
+def show_sdk_fields(names):
+    label = "SDK field" if len(names) == 1 else "SDK fields"
+    if 24 + max(map(len, names)) <= shutil.get_terminal_size().columns:
+        detail(label, "\n".join(names))
+    else:
+        note(label)
+        for name in names:
+            print("    " + wrapped(name, indent=4))
+
+
+def prompt_text(label):
+    hint = "[Enter to cancel] > "
+    gap = "  " if text_width(label) + len(hint) + 2 <= shutil.get_terminal_size().columns else "\n"
+    return styled(wrapped(label), "1") + gap + hint
+
+
+def show_mode(args):
+    if args.restore:
+        mode = "Restore  |  Confirmation required"
+    elif args.apply:
+        mode = "Apply  |  Confirmation required"
+    elif args.measure_gop:
+        mode = "Measure GOP  |  Read-only"
+    elif args.stream is not None:
+        mode = "Preview  |  Read-only"
+    else:
+        mode = "Read-only check"
+    gap = "  |  " if len(TITLE) + len(mode) + 5 <= shutil.get_terminal_size().columns else "\n"
+    print(styled(TITLE, "1;36") + gap + wrapped(mode), flush=True)
+
+
+# Match whole family identifiers. BC1C and C1HC are distinct from C1C.
 MODEL_PATTERN = re.compile(
     r"^(?:CS[-_ ])?(?P<family>C1C|H3C|H8C)(?:[-_ (][A-Z0-9._() +/\-]+)?$",
     re.IGNORECASE | re.ASCII,
 )
 FAMILIES = {"C1C": "C1C", "H3C": "H3c", "H8C": "H8c"}
-# A ficha da EZVIZ para estas duas revisões especifica somente H.264.
+# EZVIZ lists only H.264 for these two revisions.
 C1C_D0 = re.compile(r"^(?:CS-)?C1C-D0-1D[12]WFR(?:-BR)?$", re.IGNORECASE | re.ASCII)
-# Consultas em campo, sem faixa de GOP anunciada. Não extrapolar para a família.
+# Only these specific revisions were observed without an advertised GOP range.
 C1C_GOP_REVISIONS = {
     ("CS-C1C-D0-1D2WFR-BR", "V5.2.8 build 230707"),
     ("CS-C1C-E0-1E2WF-BR", "V5.3.2 build 250109"),
 }
-# Tamanhos medidos nas duas revisões abaixo. Não generalizar por família.
+# Measured sizes apply only to the two revisions below.
 H_SUB_NOMINAL = {1: (352, 240), 3: (704, 480)}
 H_SUB_RTSP = {1: (512, 288), 3: (768, 432)}
 H8C_230920 = ("CS-H8C-R100-1K2WKFL-BR", "V5.3.8 build 230920")
 H3C_251021 = ("CS-H3C-R100-1K2WFL", "V5.3.8 build 251021")
 H_SUBSTREAM_REVISIONS = {H8C_230920, H3C_251021}
-# Manter separadas as permissões para GOP sem faixa e os mapas de resolução.
+# Keep GOP trial eligibility separate from resolution mappings.
 H_GOP_REVISIONS = {H8C_230920, H3C_251021}
 H264_PRIVATE, H264, H265 = 0, 1, 10
 CODECS = (H264, H265)
@@ -83,7 +239,7 @@ def rtsp_codec(code):
 
 
 def changes_allowed(model, current, formats):
-    # O código privado só pode ser preservado. Não o usar como alvo de conversão.
+    # Preserve private H.264 identifiers and exclude them as conversion targets.
     if current == H264_PRIVATE:
         return ()
     return tuple(
@@ -92,6 +248,8 @@ def changes_allowed(model, current, formats):
         if c in formats and c != current and not (c == H265 and C1C_D0.fullmatch(model))
     )
 
+
+# Read-only ONVIF and RTSP access
 
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
 DEV = "http://www.onvif.org/ver10/device/wsdl"
@@ -113,24 +271,28 @@ for prefix, ns in [
     ET.register_namespace(prefix, ns)
 
 
-class Falha(Exception):
+class CameraError(Exception):
     pass
 
 
-class MissingDeviceInfo(Falha):
-    """Revisão sem identificação completa via NET_DVR_GET_DEVICECFG_V40."""
+class OnvifDenied(CameraError):
+    """The ONVIF service rejected access. Stop trying alternative profiles."""
 
 
-class NoOnvif(Falha):
-    """Serviço de identificação indisponível, sem erro de autenticação."""
+class MissingDeviceInfo(CameraError):
+    """NET_DVR_GET_DEVICECFG_V40 returned incomplete device information."""
 
 
-class RtspDenied(Falha):
+class NoOnvif(CameraError):
+    """The identification service is unavailable without an authentication error."""
+
+
+class RtspDenied(CameraError):
     pass
 
 
-class UnknownSubstreamSize(Falha):
-    """Tamanho secundário desconhecido, com principal e codecs conferidos."""
+class UnknownSubstreamSize(CameraError):
+    """Unrecognized substream size after checking the main stream and both codecs."""
 
 
 def tag(ns, name):
@@ -154,7 +316,7 @@ def b64(b):
     return base64.b64encode(b).decode("ascii")
 
 
-class SemRedirecionamento(ur.HTTPRedirectHandler):
+class NoRedirect(ur.HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
 
@@ -172,7 +334,7 @@ class Camera:
         self.binding = None
 
     def endpoint(self, ns, url):
-        # A senha e o token WSSE só devem ir ao endereço digitado.
+        # Send the password and WSSE token only to the selected IP address.
         x = urlsplit(url)
         if x.scheme not in ("http", "https") or not x.path.startswith("/"):
             return
@@ -188,7 +350,7 @@ class Camera:
             "GetProfiles",
             "GetVideoEncoderConfigurationOptions",
         }:
-            raise Falha("Operação não permitida nesta consulta ONVIF.")
+            raise CameraError("This ONVIF operation is outside the read-only allowlist.")
         env = ET.Element(tag(SOAP, "Envelope"))
         if auth:
             created = datetime.fromtimestamp(time.time() + self.offset, timezone.utc).strftime(
@@ -228,7 +390,7 @@ class Camera:
             "SOAPAction": f'"{action}"',
         }
         req = ur.Request(url, ET.tostring(env, "utf-8", xml_declaration=True), headers)
-        handlers = [ur.ProxyHandler({}), SemRedirecionamento()]
+        handlers = [ur.ProxyHandler({}), NoRedirect()]
         if auth:
             pw = ur.HTTPPasswordMgrWithDefaultRealm()
             pw.add_password(None, url, self.user, self.password)
@@ -238,16 +400,17 @@ class Camera:
             try:
                 result = opener.open(req, timeout=7)
             except ue.HTTPError as err:
-                if err.code in (401, 403):
-                    raise Falha(
-                        f"{method}: acesso negado (HTTP {err.code}). Confira usuário, senha local e relógio."
-                    )
                 result = err
             with result:
-                raw = result.read(2_000_000)
                 status = result.code
+                if status in (401, 403):
+                    raise OnvifDenied(
+                        f"{method} denied access (HTTP {status}). "
+                        "Check the username, local password and clock."
+                    )
+                raw = result.read(2_000_000)
             if method == "GetDeviceInformation" and status in (404, 405, 501):
-                raise NoOnvif(f"Serviço ONVIF ausente (HTTP {status}).")
+                raise NoOnvif(f"ONVIF service unavailable (HTTP {status}).")
             root = ET.fromstring(raw)
         except ET.ParseError:
             if (
@@ -255,21 +418,21 @@ class Camera:
                 and status == 200
                 and raw.lstrip().lower().startswith((b"<html", b"<!doctype html"))
             ):
-                raise NoOnvif("O endereço de identificação ONVIF retornou uma página HTML.") from None
-            raise Falha(f"{method}: HTTP {status}, resposta sem XML ONVIF válido.")
+                raise NoOnvif("The ONVIF identification endpoint returned HTML.") from None
+            raise CameraError(f"{method} returned invalid ONVIF XML (HTTP {status}).")
         except (OSError, ValueError) as err:
             if (
                 method == "GetDeviceInformation"
                 and isinstance(err, OSError)
                 and not isinstance(err, ue.HTTPError)
             ):
-                raise NoOnvif("Serviço de identificação ONVIF inacessível.")
-            raise Falha(
-                f"{method}: erro de conexão ou autenticação ({type(err).__name__}). Confira IP e porta ONVIF."
+                raise NoOnvif("The ONVIF identification service is unreachable.")
+            raise CameraError(
+                f"{method} connection or authentication failed ({type(err).__name__}). Check the IP and ONVIF port."
             )
         resp = root.find(".//{*}" + method + "Response")
         if resp is None or status != 200:
-            raise Falha(f"{method} sem resposta válida (HTTP {status}).")
+            raise CameraError(f"No valid response to {method} (HTTP {status}).")
         return resp
 
     def identify(self, model, firmware, identity):
@@ -280,10 +443,11 @@ class Camera:
             or not self.firmware
             or any(not s.isprintable() or len(s) > 128 for s in (self.model, self.firmware))
         ):
-            raise Falha(
-                "O aparelho não informou modelo C1C, H3c ou H8c e firmware válidos. Nenhuma gravação."
+            raise CameraError(
+                "The camera did not report a valid C1C, H3c or H8c model and firmware. No changes sent."
             )
-        print(f"Câmera {self.model} | firmware {self.firmware}")
+        detail("Model", self.model)
+        detail("Firmware", self.firmware)
 
     def start(self, sdk, no_onvif=False):
         self.no_onvif = no_onvif
@@ -291,37 +455,34 @@ class Camera:
             info = sdk.device_info()
         except MissingDeviceInfo as exc:
             if self.no_onvif:
-                raise MissingDeviceInfo(f"{exc} O uso do ONVIF foi desativado.") from None
-            print(exc, "Consultando a identificação via ONVIF.")
+                raise MissingDeviceInfo(f"{exc} ONVIF is disabled.") from None
+            print(exc, "Checking device information via ONVIF...")
             self.discover()
-            print("Identificação ONVIF", "Media2" if self.media == M2 else "Media1")
+            detail("Identification", "ONVIF Media2" if self.media == M2 else "ONVIF Media1")
             return
         self.native = True
         self.media = None
         self.profiles = None
         self.identify(*info)
-        print(
-            "Identificação SDK | canal 1 | ONVIF desativado."
-            if no_onvif
-            else "Identificação SDK | canal 1 | ONVIF complementar, se necessário."
-        )
+        detail("Identification", "SDK, channel 1")
+        detail("ONVIF", "Disabled" if no_onvif else "Available as a fallback")
 
     def supplementary(self):
-        """Consultar o ONVIF no máximo uma vez para descobrir perfis ausentes."""
+        """Query ONVIF at most once to discover missing profiles."""
         if not self.native:
             return self
         if self.no_onvif or self.onvif_checked:
             return self.onvif
         self.onvif_checked = True
         aux = Camera(self.ip, self.port, self.user, self.password)
-        print("Consultando informações complementares pelo ONVIF...")
+        print("Checking additional options via ONVIF...")
         try:
             aux.discover()
         except NoOnvif as exc:
-            print(exc, "Usando apenas os limites disponíveis no SDK.")
+            print(exc, "Using only the limits available from the SDK.")
             return None
         if aux.family != self.family or not same_variant(self.model, aux.model):
-            raise Falha("Modelos divergentes entre SDK e ONVIF. Nenhuma gravação.")
+            raise CameraError("The SDK and ONVIF reported different models. No changes sent.")
         if self.binding:
             validate_streams(aux, *self.binding)
         self.onvif = aux
@@ -336,7 +497,7 @@ class Camera:
         return aux.video_profiles(aux.media) == aux.profiles
 
     def native_streams(self):
-        # Usar exclusivamente o IP digitado. Nenhum segredo é passado nos argumentos do ffprobe.
+        # Use only the selected IP. Keep credentials out of ffprobe arguments.
         account = quote(self.user, safe="") + ":" + quote(self.password, safe="")
         pairs = (
             ("/ch1/main", "/ch1/sub"),
@@ -350,18 +511,17 @@ class Camera:
                 sub = self.probe(1)
             except RtspDenied:
                 raise
-            except Falha:
+            except CameraError:
                 continue
             if smaller(sub[1], main[1]):
-                print(f"RTSP direto | {paths[0]} | {paths[1]}")
-                print("RTSP | principal", video(main), "| secundário", video(sub))
+                stream_table([("Direct RTSP path", *paths), ("RTSP video", video(main), video(sub))])
                 return main, sub
         aux = self.supplementary()
         if aux is not None:
             self.uris = aux.uris
             return self.streams()
-        raise Falha(
-            "Não foi possível identificar dois fluxos RTSP distintos na porta 554. Confira o RTSP local."
+        raise CameraError(
+            "Could not identify two distinct RTSP streams on port 554. Check local RTSP access."
         )
 
     def discover(self):
@@ -380,7 +540,7 @@ class Camera:
                     )
                 ]
                 self.offset = datetime(*parts, tzinfo=timezone.utc).timestamp() - time.time()
-        except (ValueError, Falha):
+        except (ValueError, CameraError):
             pass
         info = self.call(DEV, "GetDeviceInformation")
         serial = val(info, "SerialNumber")
@@ -402,15 +562,15 @@ class Camera:
                 self.media = ns
                 self.uris = [self.uri(ns, p[0]) for p in self.profiles]
                 if self.uris[0] == self.uris[1]:
-                    raise Falha("Os dois fluxos têm a mesma URI RTSP.")
-                for name, (_, dims, _, _) in zip(("principal", "secundário"), self.profiles):
-                    print(f"ONVIF {name} | {dims[0]}x{dims[1]}")
+                    raise CameraError("Both streams have the same RTSP URI.")
+                detail("ONVIF main stream", dimensions(self.profiles[0][1]))
+                detail("ONVIF substream", dimensions(self.profiles[1][1]))
                 return
-            except Falha as exc:
+            except CameraError as exc:
                 print("Media2" if ns == M2 else "Media1", str(exc))
-                if "acesso negado" in str(exc):
+                if isinstance(exc, OnvifDenied):
                     raise
-        raise Falha("Não foi possível distinguir dois perfis de vídeo ONVIF. Nenhuma gravação.")
+        raise CameraError("Could not distinguish two ONVIF video profiles. No changes sent.")
 
     def video_profiles(self, ns):
         reply = self.call(ns, "GetProfiles", [("Type", "All")] if ns == M2 else [])
@@ -428,15 +588,15 @@ class Camera:
                 or not p.get("token")
                 or not enc.get("token")
             ):
-                raise Falha("Perfil ONVIF incompleto.")
+                raise CameraError("Incomplete ONVIF profile.")
             entries.append(
                 (p.get("token"), (int(width), int(height)), enc.get("token"), val(enc, "UseCount", "1"))
             )
         if len(entries) != 2:
-            raise Falha("Número inesperado de perfis de vídeo.")
+            raise CameraError("Unexpected number of video profiles.")
         main, sub = sorted(entries, key=lambda p: p[1][0] * p[1][1], reverse=True)
         if main[0] == sub[0] or main[2] == sub[2] or not smaller(sub[1], main[1]):
-            raise Falha("Identificação ambígua dos encoders.")
+            raise CameraError("Cannot identify the two encoders unambiguously.")
         return (main, sub)
 
     def uri(self, ns, profile):
@@ -449,12 +609,12 @@ class Camera:
         reply = self.call(ns, "GetStreamUri", [stream, ("ProfileToken", profile)])
         x = urlsplit(val(reply, "Uri") or val(reply, "MediaUri/Uri"))
         if x.scheme != "rtsp" or not x.hostname or not x.path:
-            raise Falha("URI RTSP inválida.")
+            raise CameraError("Invalid RTSP URI.")
         account = quote(self.user, safe="") + ":" + quote(self.password, safe="")
         return x._replace(netloc=f"{account}@{self.ip}:{x.port or 554}", fragment="").geturl()
 
     def ffprobe(self, n, entries, *options, timeout=15):
-        # A senha segue pela entrada padrão. Não mostrar a saída de erro do ffprobe.
+        # Pass the password via stdin. Never display ffprobe stderr.
         cmd = [
             "ffprobe",
             "-v",
@@ -484,10 +644,8 @@ class Camera:
             return json.loads(p.stdout)
         except subprocess.CalledProcessError as err:
             if re.search(rb"(?i)\b(?:401 Unauthorized|403 Forbidden)\b", err.stderr or b""):
-                raise RtspDenied(
-                    "Acesso RTSP negado. Verifique o acesso local antes de prosseguir."
-                ) from None
-            raise Falha(f"RTSP não confirmado para o fluxo {n + 1}.") from None
+                raise RtspDenied("RTSP access denied. Check local access before continuing.") from None
+            raise CameraError(f"Could not verify RTSP stream {n + 1}.") from None
         except (
             subprocess.SubprocessError,
             ValueError,
@@ -497,8 +655,8 @@ class Camera:
             IndexError,
             OSError,
         ):
-            raise Falha(
-                f"RTSP não confirmado para o fluxo {n + 1}. Verifique o ffprobe 7+ e o limite de conexões."
+            raise CameraError(
+                f"Could not verify RTSP stream {n + 1}. Check ffprobe 7+ and the connection limit."
             ) from None
 
     def probe(self, n):
@@ -510,12 +668,12 @@ class Camera:
                 raise ValueError
             return codec, dims
         except (ValueError, AttributeError, TypeError, KeyError, IndexError, OverflowError):
-            raise Falha(f"Dados de vídeo inválidos no fluxo RTSP {n + 1}.") from None
+            raise CameraError(f"Invalid video data on RTSP stream {n + 1}.") from None
 
     def measure_gop(self, flow, block):
         interval = nominal_interval(block)
         seconds = min(45, max(6, math.ceil(2 * interval) + 3)) if interval else 35
-        print(f"Amostra RTSP do {flow.label} | cerca de {seconds} s de vídeo...", flush=True)
+        print(f"Sampling about {seconds} s of RTSP video from the {flow.label}...", flush=True)
         try:
             data = self.ffprobe(
                 flow,
@@ -526,44 +684,59 @@ class Camera:
                 timeout=seconds + 15,
             )
             gaps = keyframe_gaps(data["frames"])
-        except (Falha, KeyError, ValueError, TypeError, OverflowError):
-            print("Medição inconclusiva. Não foi possível analisar os quadros do RTSP.")
+        except (CameraError, KeyError, ValueError, TypeError, OverflowError):
+            print("Inconclusive measurement. Could not analyze the RTSP frames.")
             return False
         rate = observed_fps(data["frames"])
+        heading(f"RTSP sample  |  {flow.label}")
         if rate is not None:
-            print(f"FPS médio na amostra RTSP do {flow.label} | {rate:.2f} fps")
+            detail("Average frame rate", f"{rate:.2f} fps")
         if not gaps:
-            print("Medição inconclusiva. A amostra contém menos de dois quadros-chave.")
+            print("Inconclusive measurement. The sample contains fewer than two keyframes.")
             return False
-        print(f"RTSP | {flow.label} | {len(gaps)} intervalo(s) entre quadros-chave na amostra")
-        for count, duration in sorted(set(gaps), key=lambda pair: (pair[0], pair[1] or 0))[:6]:
-            elapsed = f" | {duration:g} s" if duration is not None else ""
-            print(f"  {count} quadros{elapsed}")
+        detail("Keyframe intervals", len(gaps))
+        samples = sorted(set(gaps), key=lambda pair: (pair[0], pair[1] or 0))[:6]
+        table(
+            [
+                (f"{count} frames", f"{duration:g} s" if duration is not None else "Time unavailable")
+                for count, duration in samples
+            ]
+        )
         if interval is not None:
             matched = sum(count == block.wIntervalFrameI for count, _ in gaps)
-            print(
-                f"Intervalos com o GOP configurado ({block.wIntervalFrameI} quadros) | {matched}/{len(gaps)}"
-            )
+            detail("GOP matches", f"{matched}/{len(gaps)} intervals ({block.wIntervalFrameI} frames)")
             if matched != len(gaps):
                 print(
-                    "A amostra difere do GOP nominal. A cena ou perdas de vídeo podem alterar o intervalo."
+                    "The sample differs from the nominal GOP. Scene changes or frame loss can affect spacing."
                 )
         return True
 
-    def streams(self):
+    def streams(self, *, header=True):
         result = []
         for n in range(2):
             try:
                 result.append(self.probe(n))
-            except Falha as exc:
+            except CameraError as exc:
                 print(exc)
                 result.append(None)
-        print("RTSP | principal", video(result[0]), "| secundário", video(result[1]))
+        stream_table([("RTSP video", video(result[0]), video(result[1]))], header=header)
         return tuple(result)
 
 
+def stream_table(rows, *, header=True):
+    """Use the same column boundaries for SDK, RTSP and verification results."""
+    if header:
+        rows = [("Setting", "Main stream", "Substream"), *rows]
+    columns = min(100, shutil.get_terminal_size().columns)
+    gap = "  |  " if columns >= 70 else " | " if columns >= 44 else "|"
+    available = max(6, columns - 2 - 2 * len(gap))
+    label = min(19, available // 3)
+    sub = (available - label) // 2
+    table(rows, gap=gap, widths=(label, available - label - sub, sub))
+
+
 def observed_fps(frames):
-    """Usar o tempo de apresentação do vídeo, inclusive no modo FULL."""
+    """Use video presentation timestamps, including in FULL mode."""
     stamps = []
     for frame in frames:
         try:
@@ -579,7 +752,7 @@ def observed_fps(frames):
 
 
 def keyframe_gaps(frames):
-    """Contar quadros decodificados entre pares completos de quadros-chave."""
+    """Count decoded frames between complete pairs of keyframes."""
     previous = None
     result = []
     if not isinstance(frames, list):
@@ -603,22 +776,22 @@ def keyframe_gaps(frames):
 
 def video(result):
     if result is None:
-        return "indisponível"
+        return "unavailable"
     code, (width, height) = result
     return f"{codec_name(code)} {width}x{height}"
 
 
 def codec_name(code):
-    return {H264_PRIVATE: "H.264 privado", H264: "H.264", H265: "H.265"}.get(code, f"código {code}")
+    return {H264_PRIVATE: "private H.264", H264: "H.264", H265: "H.265"}.get(code, f"code {code}")
 
 
-# Tipos do HCNetSDK Linux64. Dados em ordem nativa da biblioteca, não da rede.
+# Linux64 HCNetSDK types in the library's native byte order.
 B, W, D, L = C.c_uint8, C.c_uint16, C.c_uint32, C.c_int32
 P, S = C.c_void_p, C.c_char_p
 
 
 class DeviceV40(C.Structure):
-    """Campos usados apenas para leitura. O SDK nativo entrega valores na ordem do host."""
+    """Read-only fields. The native SDK returns values in host byte order."""
 
     _fields_ = [
         ("dwSize", D),
@@ -684,16 +857,21 @@ SIZE = C.sizeof(Config)
 
 
 class Flow(IntEnum):
-    PRINCIPAL = 0
-    SECUNDARIO = 1
+    MAIN = 0
+    SUB = 1
 
     @property
     def label(self):
-        return ("principal", "secundário")[self]
+        return ("main stream", "substream")[self]
 
     @property
     def key(self):
         return self.name.lower()
+
+    @property
+    def backup_key(self):
+        # Preserve the original JSON schema across all backup versions.
+        return ("principal", "secundario")[self]
 
     @property
     def attr(self):
@@ -734,22 +912,22 @@ def validate_layout():
         DeviceV40.byChanNum.offset,
         DeviceV40.byHighIPChanNum.offset,
     ) != (180, 140, 124, 170):
-        raise Falha("Estrutura de identificação do SDK incompatível.")
+        raise CameraError("Incompatible SDK device information layout.")
     if (
         C.sizeof(Stream),
         SIZE,
-        Flow.PRINCIPAL.field,
-        Flow.SECUNDARIO.field,
-        Flow.PRINCIPAL.rate_field,
-        Flow.SECUNDARIO.rate_field,
-        Flow.PRINCIPAL.fps_field,
-        Flow.SECUNDARIO.fps_field,
-        Flow.PRINCIPAL.gop_field,
-        Flow.SECUNDARIO.gop_field,
-        Flow.PRINCIPAL.res_field,
-        Flow.SECUNDARIO.res_field,
+        Flow.MAIN.field,
+        Flow.SUB.field,
+        Flow.MAIN.rate_field,
+        Flow.SUB.rate_field,
+        Flow.MAIN.fps_field,
+        Flow.SUB.fps_field,
+        Flow.MAIN.gop_field,
+        Flow.SUB.gop_field,
+        Flow.MAIN.res_field,
+        Flow.SUB.res_field,
     ) != (28, 116, 20, 104, 8, 92, 12, 96, 16, 100, 5, 89):
-        raise Falha("Estrutura do SDK incompatível nesta arquitetura.")
+        raise CameraError("Incompatible SDK layout on this architecture.")
 
 
 def library_name(name):
@@ -757,7 +935,7 @@ def library_name(name):
 
 
 def copy_libraries(entries, opener, destination):
-    """Copia apenas bibliotecas regulares de uma distribuição oficial escolhida pelo usuário."""
+    """Copy only regular libraries from the user-selected official package."""
     choices = []
     records = {}
     for entry in entries:
@@ -765,7 +943,7 @@ def copy_libraries(entries, opener, destination):
         if key.is_absolute() or ".." in key.parts or not library_name(key.name):
             continue
         if key in records:
-            raise Falha("SDK com arquivos duplicados. Escolha a pasta lib já extraída.")
+            raise CameraError("Duplicate SDK files. Select the extracted lib directory.")
         records[key] = entry
     for key in records:
         if key.name == "libhcnetsdk.so" and (key.parent / "libHCCore.so") in records:
@@ -776,8 +954,9 @@ def copy_libraries(entries, opener, destination):
         direct = [p for p in choices if p.name.lower() == "lib"]
         choices = direct or choices
     if len(choices) != 1:
-        raise Falha(
-            "Não encontrei um único conjunto de bibliotecas do SDK. Extraia o pacote e use --sdk com a pasta que contém libhcnetsdk.so e HCNetSDKCom."
+        raise CameraError(
+            "Could not identify a single SDK library set. Extract the package and point "
+            "--sdk to the directory with libhcnetsdk.so and HCNetSDKCom."
         )
     folder = choices[0]
     (destination / "HCNetSDKCom").mkdir()
@@ -785,13 +964,13 @@ def copy_libraries(entries, opener, destination):
     for key, entry in records.items():
         if key.parent not in (folder, folder / "HCNetSDKCom"):
             continue
-        # Nomes validados. Não extrair links ou arquivos não relacionados.
+        # Only extract validated library names. Skip links and unrelated files.
         target = destination / key.relative_to(folder)
         with opener(entry) as src, target.open("xb") as dest:
             while chunk := src.read(1024 * 1024):
                 total += len(chunk)
                 if total > 400 * 1024 * 1024:
-                    raise Falha("Tamanho das bibliotecas acima do esperado.")
+                    raise CameraError("The SDK libraries exceed the expected size.")
                 dest.write(chunk)
 
 
@@ -818,11 +997,11 @@ def unpack(source, dest):
         with tarfile.open(source, "r:*") as arch:
             copy_libraries([i.name for i in arch if i.isfile()], arch.extractfile, dest)
     else:
-        raise Falha("Informe em --sdk o pacote oficial Linux64 (ZIP, TAR ou pasta extraída).")
+        raise CameraError("Set --sdk to the official Linux64 package (ZIP, TAR or extracted directory).")
 
 
 class SDK:
-    """API nativa HCNetSDK com login local síncrono e um único canal."""
+    """Native HCNetSDK interface with synchronous local login and one channel."""
 
     def __init__(self, folder):
         self.uid = -1
@@ -847,42 +1026,42 @@ class SDK:
             self.getability = bind("GetDeviceAbility", L, L, D, P, D, P, D)
             self.setcfg = bind("SetDVRConfig", L, L, D, L, P, D)
         except (OSError, AttributeError) as exc:
-            raise Falha(f"Falha ao carregar o HCNetSDK Linux64. {exc}") from None
+            raise CameraError(f"Could not load HCNetSDK for Linux64. {exc}") from None
         name = os.fsencode(folder) + b"/"
         if len(name) >= 245:
-            raise Falha("Caminho temporário muito longo para o SDK.")
+            raise CameraError("The temporary path is too long for the SDK.")
         self.paths = [C.create_string_buffer(name, 384)]
         if not self.initcfg(2, self.paths[0]):
-            raise Falha(f"Configuração do caminho do SDK falhou. Código {self.last()}.")
+            raise CameraError(f"Could not set the SDK path (code {self.last()}).")
         for suffix in (".3", ".1.1", ".1.0.0", ""):
             paths = [folder / ("lib" + stem + ".so" + suffix) for stem in ("crypto", "ssl")]
             if all(p.is_file() for p in paths):
                 for key, path in enumerate(paths, 3):
                     self.paths.append(C.create_string_buffer(os.fsencode(path), 384))
                     if not self.initcfg(key, self.paths[-1]):
-                        raise Falha(f"Configuração das dependências falhou. Código {self.last()}.")
+                        raise CameraError(f"Could not configure SDK dependencies (code {self.last()}).")
                 break
         if not self.init():
-            raise Falha(f"Falha ao iniciar HCNetSDK. Código {self.last()}.")
+            raise CameraError(f"Could not initialize HCNetSDK (code {self.last()}).")
 
     def open(self, host, password):
-        data = C.create_string_buffer(2048)  # saída NET_DVR_DEVICEINFO_V30, nunca exibida
+        data = C.create_string_buffer(2048)  # NET_DVR_DEVICEINFO_V30 output, never displayed
         self.connect(5000, 1)
         self.uid = self.login(host.encode("ascii"), 8000, b"admin", password.encode(), data)
         if self.uid < 0:
             code = self.last()
             detail = {
-                1: "Usuário ou senha recusados. Confira o IP e a senha local de admin desta câmera. "
-                "Evite novas tentativas até confirmar a credencial para não bloquear a conta.",
-                2: "Acesso não autorizado.",
-                5: "Limite de conexões atingido.",
-                7: "Sem conexão com a câmera. Verifique o IP e o acesso à porta TCP 8000.",
-                152: "Usuário admin inexistente no dispositivo.",
-                153: "Conta bloqueada. Aguarde o desbloqueio antes de tentar novamente.",
-            }.get(code, "Verifique o código de erro do HCNetSDK.")
-            raise Falha(
-                f"Login SDK de admin em {host}:8000 falhou. Código {code}. {detail} "
-                "Nenhuma gravação. Sem nova tentativa automática."
+                1: "The camera rejected the credentials. Check the IP and local admin password. "
+                "To avoid locking the account, verify the credentials before trying again.",
+                2: "Access denied.",
+                5: "Connection limit reached.",
+                7: "Could not connect. Check the IP and access to TCP port 8000.",
+                152: "This device has no admin account.",
+                153: "Account locked. Wait for it to unlock before trying again.",
+            }.get(code, "Check the HCNetSDK error code.")
+            raise CameraError(
+                f"SDK login as admin at {host}:8000 failed (code {code}). {detail} "
+                "No changes sent. No automatic retry."
             )
 
     def close(self):
@@ -891,35 +1070,33 @@ class SDK:
         self.cleanup()
 
     def device_info(self):
-        """Identificação por NET_DVR_GET_DEVICECFG_V40, sem confiar no nome editável do aparelho."""
+        """Identify via NET_DVR_GET_DEVICECFG_V40, ignoring the editable device name."""
         out, count = DeviceV40(), D()
         out.dwSize = C.sizeof(out)
         if not self.getcfg(self.uid, 1100, -1, C.byref(out), C.sizeof(out), C.byref(count)):
-            raise MissingDeviceInfo(
-                f"O SDK não confirmou a identificação do aparelho (1100, erro {self.last()})."
-            )
+            raise MissingDeviceInfo(f"SDK device identification failed (1100, error {self.last()}).")
         if count.value != C.sizeof(out) or out.dwSize != count.value:
             raise MissingDeviceInfo(
-                f"Identificação SDK com tamanho inesperado ({count.value}/{out.dwSize})."
+                f"Unexpected SDK device information size ({count.value}/{out.dwSize})."
             )
         channels = (out.byChanNum, out.byStartChan, out.byIPChanNum, out.byHighIPChanNum)
         if channels in ((0, 0, 0, 0), (1, 0, 0, 0)):
-            raise MissingDeviceInfo("O SDK não informou a numeração do canal de vídeo.")
+            raise MissingDeviceInfo("The SDK omitted the video channel number.")
         if channels != (1, 1, 0, 0):
-            raise Falha("Sem ONVIF, o SDK precisa confirmar um único canal de vídeo, de número 1.")
+            raise CameraError("Without ONVIF, the SDK must confirm a single video channel numbered 1.")
         serial = bytes(out.sSerialNumber).split(b"\0", 1)[0].strip()
         try:
             model = bytes(out.byDevTypeName).split(b"\0", 1)[0].decode("ascii").strip()
         except UnicodeDecodeError:
             model = ""
         if model.upper() in ("", "IP CAMERA", "IPC", "IPCAMERA", "EZVIZ", "NETWORK CAMERA"):
-            raise MissingDeviceInfo("O SDK não retornou um modelo específico.")
+            raise MissingDeviceInfo("The SDK did not return a specific model.")
         if not model_family(model):
-            raise Falha("Modelo do SDK fora das famílias C1C, H3c e H8c. Nenhuma gravação.")
+            raise CameraError("The SDK model is outside the C1C, H3c and H8c families. No changes sent.")
         version, build = out.dwSoftwareVersion, out.dwSoftwareBuildDate
         if not serial or version in (0, 0xFFFFFFFF) or build in (0, 0xFFFFFFFF):
-            raise MissingDeviceInfo("Identificação ou firmware incompleto no SDK.")
-        # Conservar todos os bits, inclusive em versões com data de compilação fora do padrão.
+            raise MissingDeviceInfo("Incomplete device identity or firmware information from the SDK.")
+        # Keep all bits, including nonstandard build dates.
         firmware = f"V{version >> 24}.{(version >> 16) & 255}.{version & 65535} build "
         try:
             date = datetime(2000 + (build >> 16), (build >> 8) & 255, build & 255)
@@ -932,24 +1109,24 @@ class SDK:
         out, count = Config(), D()
         out.dwSize = SIZE
         if not self.getcfg(self.uid, 1040, 1, C.byref(out), SIZE, C.byref(count)):
-            raise Falha(f"GetDVRConfig 1040 falhou. Código {self.last()}.")
+            raise CameraError(f"GetDVRConfig 1040 failed (code {self.last()}).")
         if count.value != SIZE or out.dwSize != SIZE:
-            raise Falha(f"Tamanho do bloco inesperado ({count.value}/{out.dwSize}, esperado {SIZE}).")
+            raise CameraError(f"Unexpected block size ({count.value}/{out.dwSize}, expected {SIZE}).")
         return bytes(out)
 
     def abilities(self):
-        # DEVICE_ENCODE_ALL_ABILITY_V20, canal de vídeo 1, sem alteração da câmera.
+        # Read DEVICE_ENCODE_ALL_ABILITY_V20 for video channel 1.
         request = b"<AudioVideoCompressInfo><VideoChannelNumber>1</VideoChannelNumber></AudioVideoCompressInfo>"
         inp = C.create_string_buffer(request)
         out = C.create_string_buffer(1024 * 1024)
         if not self.getability(self.uid, 8, inp, len(request), out, C.sizeof(out)):
-            raise Falha(f"GetDeviceAbility de vídeo falhou. Código {self.last()}.")
+            raise CameraError(f"GetDeviceAbility failed for video (code {self.last()}).")
         return parse_caps(out.value)
 
     def send(self, before, after, flow, target):
-        """Nunca repetir o SET, inclusive em caso de timeout."""
+        """Never repeat a SET, even after a timeout."""
         if self.attempted or self.uid < 0:
-            raise Falha("Operação duplicada ou sem sessão.")
+            raise CameraError("Duplicate operation or missing session.")
         check_change(before, after, flow, target)
         payload = Config.from_buffer_copy(after)
         self.attempted = True
@@ -957,9 +1134,12 @@ class SDK:
         return None if ok else int(self.last())
 
 
+# Encoder values and supported settings
+
+
 class Resolution(NamedTuple):
     index: int
-    expected: tuple[int, int]  # resposta RTSP esperada, que pode diferir do rótulo ao restaurar
+    expected: tuple[int, int]  # RTSP size may differ from the SDK label on restore.
 
 
 def dimensions(size):
@@ -967,7 +1147,7 @@ def dimensions(size):
 
 
 class Bitrate(NamedTuple):
-    """Valor bruto do DWORD do SDK. Um índice de bitrate pode coincidir com um codec."""
+    """Raw SDK DWORD. A bitrate index can have the same value as a codec."""
 
     raw: int
 
@@ -981,7 +1161,7 @@ def read_rate(raw, flow):
 
 
 class Timing(NamedTuple):
-    """Valores brutos do SDK. None mantém o campo exatamente como foi lido."""
+    """Raw SDK codes. None leaves the field exactly as read."""
 
     fps: int | None = None
     gop: int | None = None
@@ -1027,7 +1207,7 @@ def check_change(before, after, flow, target):
         or Config.from_buffer_copy(before).dwSize != SIZE
         or before[flow.field] not in READ_CODECS
     ):
-        raise Falha("Bloco de configuração ou fluxo inválido.")
+        raise CameraError("Invalid configuration block or stream.")
     expected = bytearray(before)
     if isinstance(target, Resolution):
         valid = 0 <= target.index < 254 and target.index != before[flow.res_field]
@@ -1054,7 +1234,7 @@ def check_change(before, after, flow, target):
         if valid:
             expected[flow.field] = target
     if not valid or after != expected:
-        raise Falha("Alteração bloqueada. Apenas os campos solicitados do fluxo escolhido podem mudar.")
+        raise CameraError("Change blocked. Only the requested fields on the selected stream may change.")
 
 
 AUTO_FPS, AUTO_GOP = 0xFFFFFFFE, 0xFFFE
@@ -1065,7 +1245,7 @@ def fps_label(code):
         return "FULL"
     if code == AUTO_FPS:
         return "AUTO"
-    return str(FPS[code]) if 0 < code < len(FPS) else f"desconhecido (código SDK {code})"
+    return str(FPS[code]) if 0 < code < len(FPS) else f"unknown (SDK code {code})"
 
 
 def gop_label(value):
@@ -1153,28 +1333,28 @@ def smaller(sub, main):
 
 def parse_caps(data):
     try:
-        # Algumas versões declaram GB2312. Usamos apenas nomes XML e valores numéricos.
+        # Some versions declare GB2312. Only XML names and numbers are used.
         xml = data.split(b"\x00", 1)[0].strip()
         if not xml or b"<!DOCTYPE" in xml.upper():
-            raise Falha("XML de capacidades ausente ou inesperado.")
+            raise CameraError("Missing or unexpected capabilities XML.")
         doc = ET.fromstring(xml.decode("utf-8-sig", errors="replace"))
     except (ET.ParseError, ValueError, LookupError):
-        raise Falha("Não foi possível ler as capacidades de vídeo do SDK.")
+        raise CameraError("Could not read SDK video capabilities.")
     entries = doc.findall(".//{*}VideoCompressInfo/{*}ChannelList/{*}ChannelEntry")
     channels = [item for item in entries if val(item, "ChannelNumber") == "1"]
     if len(channels) != 1:
-        raise Falha("Canal 1 ausente ou ambíguo na consulta de vídeo.")
+        raise CameraError("Channel 1 is missing or ambiguous in the video capabilities.")
     channel = channels[0]
     main = channel.findall("{*}MainChannel")
     sub = channel.findall("{*}SubChannelList/{*}SubChannelEntry")
     if len(main) != 1 or len(sub) != 1:
-        raise Falha("O SDK não identificou um único substream para o canal 1.")
+        raise CameraError("The SDK did not identify exactly one substream on channel 1.")
     result = []
     for item in (main[0], sub[0]):
         ranges = item.findall("{*}VideoEncodeType/{*}Range")
         text = (ranges[0].text or "").strip() if len(ranges) == 1 else ""
         if not re.fullmatch(r"\d{1,3}(?:\s*,\s*\d{1,3})*", text):
-            raise Falha("Lista de codecs do SDK ausente ou ambígua.")
+            raise CameraError("Missing or ambiguous SDK codec list.")
         supported = frozenset(map(int, text.split(",")))
         choices = {}
         for entry in item.findall("{*}VideoResolutionList/{*}VideoResolutionEntry"):
@@ -1183,7 +1363,7 @@ def parse_caps(data):
             if idx.isdecimal() and dims:
                 dimension = tuple(map(int, dims.groups()))
                 if int(idx) in choices and dimension != choices[int(idx)]:
-                    raise Falha("Dois tamanhos para a mesma resolução do SDK.")
+                    raise CameraError("The SDK lists two sizes for the same resolution index.")
                 choices[int(idx)] = dimension
         result.append((supported, choices, sdk_rate_nodes(item), sdk_timing_nodes(item)))
     return tuple(result)
@@ -1208,33 +1388,33 @@ class Limits(NamedTuple):
     def __str__(self):
         if self.presets is not None:
             return ", ".join(map(str, self.presets)) + " kbps"
-        return f"{self.minimum} a {self.maximum} kbps"
+        return f"{self.minimum} to {self.maximum} kbps"
 
 
 def rate_nodes(parent, key):
-    # Guardar os campos para comparar as capacidades antes e depois da confirmação.
+    # Keep these fields to compare capabilities before and after confirmation.
     return tuple((val(n, "Min"), val(n, "Max"), val(n, "Range")) for n in parent.findall("{*}" + key))
 
 
 def parse_limits(nodes):
-    """Min/Max estão em kbps. Os números em Range são índices do SDK."""
+    """Min and Max are in kbps. Range contains SDK indices."""
     low, high, presets = 16, 0x7FFFFFFD, None
     for a, b, codes in nodes:
         if a or b:
             if not (a.isdecimal() and b.isdecimal() and 0 < int(a) <= int(b)):
-                raise Falha("Limites de bitrate inválidos.")
+                raise CameraError("Invalid bitrate limits.")
             low, high = max(low, int(a)), min(high, int(b))
         if codes:
             if not re.fullmatch(r"\d{1,3}(?:\s*,\s*\d{1,3})*", codes):
-                raise Falha("Lista de bitrates inválida.")
+                raise CameraError("Invalid bitrate list.")
             values = {kbps(int(c)) for c in codes.split(",")} - {None}
             presets = values if presets is None else presets & values
         if not (a or b or codes):
-            raise Falha("Campo de bitrate vazio.")
+            raise CameraError("Empty bitrate field.")
     if presets is not None:
         presets = tuple(sorted(k for k in presets if low <= k <= high))
     if not nodes or low > high or presets == ():
-        raise Falha("Sem opções de bitrate compatíveis para o fluxo e a resolução atuais.")
+        raise CameraError("No compatible bitrate options for the active stream and resolution.")
     return Limits(low, high, presets)
 
 
@@ -1249,7 +1429,7 @@ def sdk_rate_nodes(item):
 
 
 def encoder_options(camera, flow, block, sizes, effective, ns, profile):
-    """Consulta vinculada ao perfil e ao encoder atuais. Nenhuma escrita ONVIF."""
+    """Read options bound to the current profile and encoder. No ONVIF writes."""
     token, dims, encoder, _ = profile
     fields = [("ConfigurationToken", encoder), ("ProfileToken", token)]
     name = "H264" if rtsp_codec(block.byVideoEncType) == H264 else "H265"
@@ -1258,8 +1438,8 @@ def encoder_options(camera, flow, block, sizes, effective, ns, profile):
     for params in (fields, fields[:1], fields[1:]):
         try:
             response = camera.call(ns, "GetVideoEncoderConfigurationOptions", params)
-        except Falha as exc:
-            if "acesso negado" in str(exc) or params == fields[1:]:
+        except CameraError as exc:
+            if isinstance(exc, OnvifDenied) or params == fields[1:]:
                 raise
             continue
         if ns == M2:
@@ -1294,7 +1474,7 @@ def onvif_limits(camera, flow, block, sizes, effective):
         nodes = [row for opt in options for row in rate_nodes(opt, "BitrateRange")]
         if nodes:
             return parse_limits(nodes)
-    raise Falha(f"SDK e ONVIF não informaram limites de bitrate para {name} no fluxo {flow.label}.")
+    raise CameraError(f"Neither SDK nor ONVIF reported bitrate limits for {name} on the {flow.label}.")
 
 
 def rate_limits(camera, flow, block, caps, effective):
@@ -1304,7 +1484,7 @@ def rate_limits(camera, flow, block, caps, effective):
         return "SDK", parse_limits(nodes)
     camera = camera.supplementary()
     if camera is None:
-        raise Falha("O SDK não informou limites de bitrate para a resolução ativa.")
+        raise CameraError("The SDK did not report bitrate limits for the active resolution.")
     return "ONVIF", onvif_limits(camera, flow, block, sizes, effective)
 
 
@@ -1321,31 +1501,34 @@ class TimingLimits(NamedTuple):
             gop = max(self.gop[0], other.gop[0]), min(self.gop[1], other.gop[1])
         return TimingLimits(fps, gop)
 
-    def display(self, flow):
-        fps = ", ".join(map(str, self.fps)) if self.fps else "sem valores numéricos confirmados"
+    def display(self):
+        fps = ", ".join(map(str, self.fps)) if self.fps else "no confirmed numeric values"
         gop = (
-            f"{self.gop[0]} a {self.gop[1]} quadros"
+            f"{self.gop[0]} to {self.gop[1]} frames"
             if self.gop and self.gop[0] <= self.gop[1]
-            else "sem faixa confirmada"
+            else "no confirmed range"
         )
-        print(f"Opções do {flow.label} | FPS {fps} | GOP {gop}")
+        detail("FPS options", fps)
+        detail("GOP range", gop)
 
     def validate(self, target, restoring):
         if target.fps is not None:
             if target.fps in (0, AUTO_FPS):
                 if not restoring:
-                    raise Falha("Modo especial de FPS permitido somente na restauração.")
+                    raise CameraError("Special FPS modes are only available when restoring a backup.")
             elif not self.fps or FPS[target.fps] not in self.fps:
-                raise Falha(f"FPS {fps_label(target.fps)} sem suporte confirmado para este fluxo.")
+                raise CameraError(
+                    f"Support for {fps_label(target.fps)} fps is unconfirmed on this stream."
+                )
         if target.gop is not None:
             if target.gop == AUTO_GOP and restoring:
                 return
             if not self.gop or not self.gop[0] <= target.gop <= self.gop[1]:
-                raise Falha(f"GOP {target.gop} sem suporte confirmado para este fluxo.")
+                raise CameraError(f"Support for GOP {target.gop} is unconfirmed on this stream.")
 
 
-# Variantes para as quais o SDK pode retornar uma lista de índices de FPS.
-# Excluir nomes livres e dados de identificação do diagnóstico.
+# SDK variants that may return a list of frame rate indices.
+# Exclude free text and device identifiers from diagnostics.
 SDK_FPS_TAG = re.compile(
     r"VideoFrameRate(?:[_-]?(?:P|N|PAL|NTSC|50HZ|60HZ|[0-9]{1,2}))?", re.I | re.ASCII
 )
@@ -1369,11 +1552,11 @@ SDK_DIAG_TAGS = SDK_GOP_TAGS | {
 
 
 def timing_value(text):
-    """Imprimir só listas numéricas curtas, nunca o XML, credenciais ou campos de texto."""
+    """Display only short numeric lists. Exclude XML, credentials and free text."""
     value = " ".join(text.split())
     if len(value) <= 192 and re.fullmatch(r"[0-9]{1,5}(?:[ ,;.-]+[0-9]{1,5})*", value):
         return value
-    return "formato não reconhecido" if value else "vazio"
+    return "unknown format" if value else "empty"
 
 
 def sdk_timing_nodes(root):
@@ -1403,9 +1586,9 @@ def sdk_timing_nodes(root):
             details = [timing_value(text)] if text else []
             for k, values in sorted(fields.items()):
                 details.extend(k + "=" + timing_value(v) for v in values[:2])
-            diagnostic.append(name + "(" + (", ".join(details) or "sem dados numéricos") + ")")
+            diagnostic.append(name + "(" + (", ".join(details) or "no numeric data") + ")")
             if any(len(v) > 1 for v in fields.values()):
-                # Um conjunto ambíguo não autoriza nenhuma alteração deste campo.
+                # Ambiguous options cannot authorize a change to this field.
                 if fps_tag:
                     rates.append((name, ""))
                 elif name.lower() in SDK_GOP_TAGS:
@@ -1415,7 +1598,7 @@ def sdk_timing_nodes(root):
                 if "range" in fields:
                     rates.append((name, fields["range"][0]))
                 elif not len(child) and not fields and "," in text:
-                    # Algumas revisões usam texto CSV diretamente em VideoFrameRate.
+                    # Some revisions store CSV text directly in VideoFrameRate.
                     rates.append((name + " (CSV)", text))
             elif name.lower() in SDK_GOP_TAGS and ("min" in fields or "max" in fields):
                 intervals.append((fields.get("min", [""])[0], fields.get("max", [""])[0]))
@@ -1435,28 +1618,31 @@ def active_timing_nodes(caps, flow, block):
     if len(caps[flow]) < 4:
         return
     general, entries = caps[flow][3]
-    yield "fluxo", general
+    yield "stream", general
     for index, fields in entries:
         if index == block.byResolution:
-            yield f"índice {index}", fields
+            yield f"index {index}", fields
 
 
 def show_timing_nodes(caps, flow, block):
-    parts = [
-        f"{location} | {', '.join(fields[2])}"
+    rows = [
+        (location, ", ".join(fields[2]))
         for location, fields in active_timing_nodes(caps, flow, block)
         if len(fields) > 2 and fields[2]
     ]
-    message = " | ".join(parts) or "sem campos de opções reconhecidos para o fluxo e a resolução ativa"
-    print(f"Diagnóstico SDK de FPS/GOP do {flow.label} | {message}")
+    note("SDK FPS/GOP diagnostics")
+    if rows:
+        table(rows)
+    else:
+        print("    No recognized fields for this stream and resolution.")
 
 
 def int_range(pair):
     if len(pair) != 2 or not all(re.fullmatch(r"[0-9]{1,9}", s) for s in pair):
-        raise Falha("Faixa numérica de FPS ou GOP inválida.")
+        raise CameraError("Invalid numeric FPS or GOP range.")
     lo, hi = map(int, pair)
     if hi < lo or hi < 1:
-        raise Falha("Intervalo de FPS ou GOP inconsistente.")
+        raise CameraError("Inconsistent FPS or GOP range.")
     return max(1, lo), hi
 
 
@@ -1468,15 +1654,15 @@ def sdk_timing(caps, flow, block, has_onvif_rates):
         for tag_name, text in rates:
             text = text.rstrip(",").rstrip()
             if not re.fullmatch(r"\d{1,3}(?:\s*,\s*\d{1,3})*", text):
-                raise Falha("Lista de FPS do SDK inválida.")
+                raise CameraError("Invalid SDK frame rate list.")
             codes = set(map(int, text.split(",")))
-            # Lista CSV sem Range: ignorar quando também puder representar FPS literais.
-            # O critério não depende do FPS em uso, para permitir a restauração.
+            # Skip plain CSV lists that could also represent literal frame rates.
+            # Keep this independent of the active FPS so restoration is possible.
             if tag_name.endswith(" (CSV)") and (max(codes) >= len(FPS) or not codes.difference(FPS[1:])):
                 continue
             sets.append({FPS[c] for c in codes if 0 < c < len(FPS)})
         if sets:
-            # ONVIF filtra as variantes pelo perfil em uso. Sem ele, aceitar só valores comuns.
+            # ONVIF filters by active profile. Otherwise accept only common values.
             allowed = set.union(*sets) if has_onvif_rates else set.intersection(*sets)
             result = result.combine(TimingLimits(fps=tuple(sorted(allowed))))
         for interval in intervals:
@@ -1492,7 +1678,7 @@ def onvif_timing(options):
             try:
                 supported = {float(value) for value in rates.split()}
             except ValueError:
-                raise Falha("Lista de FPS do ONVIF inválida.") from None
+                raise CameraError("Invalid ONVIF frame rate list.") from None
             result = result.combine(TimingLimits(fps=tuple(sorted(set(FPS[1:]) & supported))))
         for r in opt.findall("{*}FrameRateRange"):
             lo, hi = int_range((val(r, "Min"), val(r, "Max")))
@@ -1509,12 +1695,12 @@ def timing_limits(camera, flow, block, caps, effective, needed=None, requested_f
     primary = sdk_timing(caps, flow, block, False)
     if camera.no_onvif:
         return primary
-    # Evitar chamar ONVIF por um limite que não faz parte da alteração.
+    # Only call ONVIF for limits relevant to the requested change.
     keys = needed or ("fps", "gop")
     variants = sdk_timing(caps, flow, block, True)
     regional = "fps" in keys and primary.fps != variants.fps
     if regional and requested_fps is not None:
-        # Um valor presente nas duas listas já foi confirmado no SDK.
+        # A value present in both lists is already confirmed by the SDK.
         regional = (
             0 < requested_fps < len(FPS)
             and FPS[requested_fps] not in primary.fps
@@ -1542,24 +1728,24 @@ def timing_limits(camera, flow, block, caps, effective, needed=None, requested_f
                     continue
                 profile = other
             options = next(encoder_options(camera, flow, block, sizes, effective, ns, profile), None)
-        except Falha as exc:
-            if "acesso negado" in str(exc):
+        except CameraError as exc:
+            if isinstance(exc, OnvifDenied):
                 raise
             continue
         if options:
             limits = onvif_timing(options)
-            # O segundo serviço só completa informações ausentes no primeiro.
+            # Only use the second service to fill gaps in the first.
             result = TimingLimits(
                 result.fps if result.fps is not None else limits.fps,
                 result.gop if result.gop is not None else limits.gop,
             )
         if result.fps is not None and result.gop is not None:
             break
-    # As listas PAL e NTSC do SDK diferem. Desempatar pela lista ONVIF do perfil
-    # em uso e manter apenas valores também informados pelo SDK.
+    # If the PAL and NTSC lists differ, use the active ONVIF profile
+    # to select values also advertised by the SDK.
     if regional and result.fps is not None:
         primary = variants.combine(TimingLimits(fps=result.fps))
-    # Os limites ONVIF completam lacunas. Preservar a lista que o SDK forneceu.
+    # Use ONVIF limits only where the SDK left gaps.
     return TimingLimits(
         primary.fps if primary.fps is not None else result.fps,
         primary.gop if primary.gop is not None else result.gop,
@@ -1574,7 +1760,7 @@ def before_timing(block, keys):
 
 
 def experimental_gop_available(camera, flow, block, caps, options):
-    # Uma indicação de GOP não interpretada também impede o modo experimental.
+    # Unrecognized GOP metadata also blocks experimental mode.
     return (
         camera.native
         and (camera.model.upper(), camera.firmware) in (C1C_GOP_REVISIONS | H_GOP_REVISIONS)
@@ -1599,12 +1785,12 @@ def gop_read_only(caps, flow, block):
 
 
 def check_sdk_channel(camera, before, caps):
-    """Sem RTSP, usar somente os blocos identificados pelo SDK no canal único."""
+    """Without RTSP, use only the single-channel blocks identified by the SDK."""
     if not camera.native or not camera.no_onvif or camera.onvif is not None or not camera.identity:
-        raise Falha("O modo --somente-sdk exige identificação nativa e ONVIF desativado.")
+        raise CameraError("--sdk-only requires native device identification and ONVIF disabled.")
     validate_layout()
     if len(before) != SIZE or Config.from_buffer_copy(before).dwSize != SIZE or len(caps) != 2:
-        raise Falha("Bloco de compressão ou capacidades inconsistentes no SDK.")
+        raise CameraError("Inconsistent SDK compression block or capabilities.")
     cfg = Config.from_buffer_copy(before)
     for flow in Flow:
         block = flow.block(cfg)
@@ -1616,124 +1802,117 @@ def check_sdk_channel(camera, before, caps):
             or block.byResolution not in sizes
             or min(sizes[block.byResolution]) <= 0
         ):
-            raise Falha(f"Codec ou índice de resolução do {flow.label} sem confirmação pelo SDK.")
+            raise CameraError(
+                f"The SDK could not confirm the codec or resolution index on the {flow.label}."
+            )
 
 
 def show_sdk_gop(camera, before, caps):
     cfg = Config.from_buffer_copy(before)
     for flow in Flow:
         block = flow.block(cfg)
+        heading(f"{flow.label.capitalize()} options")
         limits = sdk_timing(caps, flow, block, False)
-        limits.display(flow)
+        limits.display()
         if block.bySmartCodec != 0 or block.byDepthMapEnable == 1:
-            print(f"Ajuste do {flow.label} bloqueado por SmartCodec ou modo de profundidade.")
+            note("Changes blocked by SmartCodec or depth mode.")
         elif gop_read_only(caps, flow, block):
-            print(f"GOP do {flow.label} marcado como somente leitura.")
+            note("The SDK marks GOP as read-only.")
         elif native_gop_trial(camera, flow, block, caps, limits):
-            print(f"GOP do {flow.label} | teste com confirmação explícita, sem faixa anunciada.")
+            note("A GOP trial is available with explicit confirmation. No range was reported.")
         elif limits.gop is None:
-            print(f"GOP do {flow.label} sem faixa utilizável. Ajuste normal indisponível.")
+            note("No usable GOP range. Standard GOP changes are unavailable.")
         interval = nominal_interval(block)
         if interval is not None:
-            print(f"Intervalo nominal do {flow.label} | {interval:.3g} s entre quadros I")
+            detail("I-frame interval", f"{interval:.3g} s (nominal)")
 
 
 def describe_timing(flow, block, target):
+    rows = []
     if target.fps is not None:
-        print(f"FPS | {fps_label(block.dwVideoFrameRate)} → {fps_label(target.fps)}")
+        rows.append(("Frame rate", fps_label(block.dwVideoFrameRate), f"{fps_label(target.fps)} fps"))
     if target.gop is not None:
-        print(f"GOP | {gop_label(block.wIntervalFrameI)} → {gop_label(target.gop)} quadros")
+        rows.append(("GOP", gop_label(block.wIntervalFrameI), f"{gop_label(target.gop)} frames"))
+    changes(*rows)
     fps = target.fps if target.fps is not None else block.dwVideoFrameRate
     gop = target.gop if target.gop is not None else block.wIntervalFrameI
     if 0 < fps < len(FPS) and 1 <= gop <= 0xFFFD:
-        print(f"Intervalo nominal entre quadros I após a troca | {gop / FPS[fps]:.3g} s")
-    print("Alterar somente", ", ".join(f"{flow.attr}.{name}" for name, _ in target.fields()))
-    print("Manter os demais campos, incluindo codec, resolução, bitrate e áudio.")
+        detail("New I-frame interval", f"{gop / FPS[fps]:.3g} s (nominal)")
+    show_sdk_fields([f"{flow.attr}.{name}" for name, _ in target.fields()])
+    note("All other fields stay unchanged, including codec, resolution, bitrate and audio.")
 
 
 def show_rates(camera, before, caps, original):
     cfg = Config.from_buffer_copy(before)
     for flow in Flow:
         block = flow.block(cfg)
+        heading(f"{flow.label.capitalize()} options")
+        report_codec(camera, caps, block, flow)
         interval = nominal_interval(block)
         if interval is not None:
-            print(f"Intervalo nominal do {flow.label} | {interval:.3g} s entre quadros I")
+            detail("I-frame interval", f"{interval:.3g} s (nominal)")
         if block.dwVideoFrameRate == 0:
-            print(
-                f"Modo FULL no {flow.label} | para medir FPS e quadros-chave, use --fluxo {flow.key} --medir-gop"
-            )
+            note(f"FULL mode. To measure FPS and keyframes, use --stream {flow.key} --measure-gop.")
         try:
             source, limits = rate_limits(camera, flow, block, caps, original[flow][1])
-            print(f"Opções de bitrate do {flow.label} | {source} | {limits}")
-        except Falha as exc:
-            print(f"Opções de bitrate do {flow.label} indisponíveis. {exc}")
-            if "acesso negado" in str(exc):
+            detail("Bitrate", f"{limits} ({source})")
+        except CameraError as exc:
+            note(f"Bitrate options unavailable. {exc}")
+            if isinstance(exc, OnvifDenied):
                 break
         if camera.family == "C1C":
             show_timing_nodes(caps, flow, block)
         try:
             limits = timing_limits(camera, flow, block, caps, original[flow][1])
-            limits.display(flow)
+            limits.display()
             if not limits.fps or not limits.gop or limits.gop[0] > limits.gop[1]:
                 if camera.family != "C1C":
                     show_timing_nodes(caps, flow, block)
-                print(
-                    "Os valores atuais não definem a faixa de ajuste. Por padrão, campos sem opções confirmadas serão preservados."
-                )
+                note("Settings without confirmed limits are preserved by default.")
                 if native_gop_trial(camera, flow, block, caps, limits):
-                    print(
-                        "GOP sem faixa | use a opção 5 para um teste isolado com confirmação explícita."
-                    )
+                    note("For a GOP-only trial, choose option 5 and confirm the value.")
                 if experimental_gop_available(camera, flow, block, caps, limits):
-                    print("Para medir sem gravar, use --medir-gop --fluxo", flow.key)
-        except Falha as exc:
-            print(f"Opções de FPS e GOP do {flow.label} indisponíveis. {exc}")
-            if "acesso negado" in str(exc):
+                    note(f"To measure without writing, use --measure-gop --stream {flow.key}")
+        except CameraError as exc:
+            note(f"FPS and GOP options unavailable. {exc}")
+            if isinstance(exc, OnvifDenied):
                 break
 
 
 def encode_rate(value, old, limits, source):
     if not limits.accepts(value):
-        raise Falha(f"Bitrate de {value} kbps fora das opções anunciadas pelo {source} ({limits}).")
-    # Preferir a representação atual quando houver uma faixa contínua.
+        raise CameraError(f"The requested {value} kbps is outside the {source} options ({limits}).")
+    # Prefer the active representation for a continuous range.
     if value in KBPS and (limits.presets is not None or old.raw < 0x80000000):
         return Bitrate(KBPS.index(value))
     if source == "ONVIF" and old.raw < 0x80000000:
-        raise Falha(
-            "O SDK não confirmou bitrate personalizado. Escolha um valor padrão, como 512 ou 768 kbps, dentro da faixa."
+        raise CameraError(
+            "The SDK did not confirm custom bitrates. Pick a standard value within range, such as 512 or 768 kbps."
         )
     return Bitrate(0x80000000 | value)
 
 
 def mode_name(block):
-    return {0: "VBR", 1: "CBR"}.get(block.byBitrateType, f"modo SDK {block.byBitrateType}")
-
-
-def params(s):
-    fps = FPS[s.dwVideoFrameRate] if s.dwVideoFrameRate < len(FPS) else None
-    return (
-        s.byVideoEncType,
-        s.byResolution,
-        fps,
-        kbps(s.dwVideoBitrate),
-        s.wIntervalFrameI,
-        s.bySmartCodec,
-    )
+    return {0: "VBR", 1: "CBR"}.get(block.byBitrateType, f"SDK mode {block.byBitrateType}")
 
 
 def describe(raw):
-    c = Config.from_buffer_copy(raw)
-    for title, s in (("principal", c.struNormHighRecordPara), ("secundário", c.struNetPara)):
-        code, res, fps, rate, gop, smart = params(s)
-        fps_text = f"{fps_label(s.dwVideoFrameRate)} fps"
-        print(
-            f"SDK {title} | {codec_name(code)} | resolução nº {res} | {fps_text} | "
-            f"{rate or '?'} kbps ({mode_name(s)}) | GOP {gop_label(gop)} | SmartCodec={smart}"
-        )
+    cfg = Config.from_buffer_copy(raw)
+    blocks = [flow.block(cfg) for flow in Flow]
+    heading("Encoder settings (SDK)")
+    rows = [
+        ("Codec", *(codec_name(b.byVideoEncType) for b in blocks)),
+        ("Resolution index", *(b.byResolution for b in blocks)),
+        ("Frame rate (fps)", *(fps_label(b.dwVideoFrameRate) for b in blocks)),
+        ("GOP (frames)", *(gop_label(b.wIntervalFrameI) for b in blocks)),
+        ("Bitrate", *(f"{kbps(b.dwVideoBitrate) or '?'} kbps ({mode_name(b)})" for b in blocks)),
+        ("SmartCodec", *(b.bySmartCodec for b in blocks)),
+    ]
+    stream_table(rows)
 
 
 def has_h_substream_mapping(camera, cfg, sizes, main_dims):
-    """Exigir a revisão e o par de índices observados, com principal identificado."""
+    """Require a tested revision, the observed index pair and a verified main stream."""
     return (
         (camera.model.upper(), camera.firmware) in H_SUBSTREAM_REVISIONS
         and sizes == H_SUB_NOMINAL
@@ -1743,7 +1922,7 @@ def has_h_substream_mapping(camera, cfg, sizes, main_dims):
 
 
 def known_substream_size(camera, cfg, sizes, effective, main_dims):
-    """Exceções apenas para o fluxo secundário, após a validação do principal."""
+    """Allow substream exceptions only after validating the main stream."""
     index = cfg.struNetPara.byResolution
     if index == 1 and has_h_substream_mapping(camera, cfg, sizes, main_dims):
         return effective == H_SUB_RTSP[index]
@@ -1753,8 +1932,8 @@ def known_substream_size(camera, cfg, sizes, effective, main_dims):
             and effective in ((768, 432), (704, 396))
             and not any(i != index and size == effective for i, size in sizes.items())
         )
-    # Relato de campo. A E0 só anunciou uma resolução secundária no SDK.
-    # O índice 1 não traduz 704x396 em outras combinações de modelo e firmware.
+    # The tested E0 advertised just one substream resolution.
+    # Index 1 maps to 704x396 only for this exact model and firmware.
     return (
         camera.model.upper() == "CS-C1C-E0-1E2WF-BR"
         and camera.firmware == "V5.3.2 build 250109"
@@ -1767,13 +1946,13 @@ def known_substream_size(camera, cfg, sizes, effective, main_dims):
 
 
 def validate_streams(camera, raw, rtsp, caps):
-    """Somente um canal, dois fluxos e mapeamento inequívoco nas interfaces disponíveis."""
+    """Require one channel and two streams with an unambiguous mapping across interfaces."""
     if not model_family(camera.model) or not camera.firmware:
-        raise Falha("Família ou firmware sem confirmação.")
+        raise CameraError("Unconfirmed model family or firmware.")
     if len(raw) != SIZE or Config.from_buffer_copy(raw).dwSize != SIZE:
-        raise Falha("Tamanho de configuração inválido.")
+        raise CameraError("Invalid configuration size.")
     if len(rtsp) != 2 or not all(rtsp) or not smaller(rtsp[1][1], rtsp[0][1]):
-        raise Falha("Não foi possível distinguir os dois fluxos RTSP.")
+        raise CameraError("Could not distinguish the two RTSP streams.")
     cfg = Config.from_buffer_copy(raw)
     for flow in Flow:
         block = flow.block(cfg)
@@ -1786,47 +1965,48 @@ def validate_streams(camera, raw, rtsp, caps):
             or code != rtsp_codec(block.byVideoEncType)
             or block.byVideoEncType not in formats
         ):
-            raise Falha(f"Codec inconsistente entre SDK e RTSP no fluxo {flow.label}.")
+            raise CameraError(f"The SDK and RTSP report different codecs on the {flow.label}.")
         if dims == effective and (camera.native or profile == effective):
             continue
         if not (
-            flow == Flow.SECUNDARIO
-            and known_substream_size(camera, cfg, sizes, effective, rtsp[Flow.PRINCIPAL][1])
+            flow == Flow.SUB
+            and known_substream_size(camera, cfg, sizes, effective, rtsp[Flow.MAIN][1])
             and (camera.native or profile in (dims, effective))
         ):
             onvif = "" if camera.native else f", ONVIF = {profile}"
-            error = UnknownSubstreamSize if flow == Flow.SECUNDARIO else Falha
+            error = UnknownSubstreamSize if flow == Flow.SUB else CameraError
             raise error(
-                f"Resolução divergente no fluxo {flow.label} (SDK nº {block.byResolution} = {dims}, RTSP = {effective}{onvif}). Nenhuma gravação."
+                f"Resolution mismatch on the {flow.label} (SDK index {block.byResolution} = {dims}, RTSP = {effective}{onvif}). No changes sent."
             )
-        print(
-            f"Secundário | índice {block.byResolution} do SDK ({dims[0]}x{dims[1]} nominal) e RTSP {effective[0]}x{effective[1]}. Índice mantido."
+        note(
+            f"The substream uses SDK index {block.byResolution} "
+            f"({dimensions(dims)} nominal, {dimensions(effective)} over RTSP)."
         )
 
 
 def h_substream_recovery(camera, raw, caps, streams):
-    """Aplicável só após conferir o principal, os codecs e a ordem dos fluxos."""
+    """Only valid after checking the main stream, codecs and stream order."""
     return (
         camera.native
         and camera.onvif is None
         and bool(camera.identity)
         and (camera.model.upper(), camera.firmware) in H_SUBSTREAM_REVISIONS
         and tuple(urlsplit(uri).path for uri in camera.uris) == ("/ch1/main", "/ch1/sub")
-        and raw[Flow.PRINCIPAL.res_field] == 27
-        and streams[Flow.PRINCIPAL] == (H264, (1920, 1080))
-        and streams[Flow.SECUNDARIO][0] == H264
-        and raw[Flow.SECUNDARIO.res_field] == 1
-        and caps[Flow.SECUNDARIO][1] == H_SUB_NOMINAL
+        and raw[Flow.MAIN.res_field] == 27
+        and streams[Flow.MAIN] == (H264, (1920, 1080))
+        and streams[Flow.SUB][0] == H264
+        and raw[Flow.SUB.res_field] == 1
+        and caps[Flow.SUB][1] == H_SUB_NOMINAL
     )
 
 
 def resolution_options(camera, flow, before, caps, streams):
-    """Só admitir tamanhos únicos que mantenham os dois fluxos distinguíveis."""
+    """Accept only unique sizes that keep the streams distinguishable."""
     active = before[flow.res_field]
     sizes = caps[flow][1]
     other = streams[flow.other][1]
     if (
-        flow == Flow.SECUNDARIO
+        flow == Flow.SUB
         and has_h_substream_mapping(camera, Config.from_buffer_copy(before), sizes, other)
         and streams[flow][1] == H_SUB_RTSP.get(active)
     ):
@@ -1843,104 +2023,101 @@ def resolution_options(camera, flow, before, caps, streams):
         and active < 254
         and size != streams[flow][1]
         and list(sizes.values()).count(size) == 1
-        and (smaller(other, size) if flow == Flow.PRINCIPAL else smaller(size, other))
+        and (smaller(other, size) if flow == Flow.MAIN else smaller(size, other))
     }
 
 
 def resolution_label(nominal, target):
     if nominal == target.expected:
         return dimensions(nominal)
-    return f"{dimensions(target.expected)} RTSP (SDK nº {target.index}, {dimensions(nominal)} nominal)"
+    return (
+        f"{dimensions(target.expected)} RTSP (SDK index {target.index}, {dimensions(nominal)} nominal)"
+    )
 
 
 def show_resolutions(camera, flow, before, caps, streams):
     active = before[flow.res_field]
     sizes = caps[flow][1]
     effective = dimensions(streams[flow][1])
-    print(
-        f"Resolução do {flow.label} | RTSP atual {effective} | SDK nº {active} ({dimensions(sizes[active])} nominal)"
-    )
+    heading(f"{flow.label.capitalize()} resolution")
+    detail("Current RTSP size", effective)
+    detail("Current SDK index", f"{active} ({dimensions(sizes[active])} nominal)")
     options = resolution_options(camera, flow, before, caps, streams)
     if len(sizes) == 1:
-        print(f"  Sem outro índice de resolução anunciado para o {flow.label}.")
+        note("No other resolution index advertised.")
     elif any(size != target.expected for size, target in options.items()):
-        print(
-            "  Alternativas por tamanho | "
-            + ", ".join(resolution_label(size, target) for size, target in options.items())
-        )
+        for i, (size, target) in enumerate(options.items()):
+            detail("Alternative sizes" if i == 0 else "", resolution_label(size, target))
     elif options:
-        print("  Alternativas nominais por tamanho | " + ", ".join(dimensions(size) for size in options))
+        detail("Alternative sizes", ", ".join(dimensions(size) for size in options) + " (nominal)")
     else:
-        print("  Nenhuma alternativa inequívoca mantém o secundário menor que o principal.")
+        note("No unique alternative keeps the substream smaller than the main stream.")
     return options
 
 
 def check_resolution(camera, flow, before, caps, streams, target):
-    """Conferir o índice no fluxo correto e comparar com limites no destino."""
+    """Check the selected stream index and the limits at the target resolution."""
     sizes = caps[flow][1]
     cfg = Config.from_buffer_copy(before)
     block = flow.block(cfg)
     if target.index not in sizes or not 0 <= target.index < 254 or block.byResolution >= 254:
-        raise Falha("Índice de resolução indisponível ou reservado no SDK.")
+        raise CameraError("Unavailable or reserved SDK resolution index.")
     block.byResolution = target.index
     main, sub = [stream[1] for stream in streams]
-    if flow == Flow.PRINCIPAL:
+    if flow == Flow.MAIN:
         main = target.expected
     else:
         sub = target.expected
     if not smaller(sub, main):
-        raise Falha(
-            "O secundário precisa ter largura e altura menores que o principal para identificar os dois fluxos."
-        )
+        raise CameraError("The substream must be smaller than the main stream in both width and height.")
     if sizes[target.index] != target.expected and not (
-        flow == Flow.SECUNDARIO and known_substream_size(camera, cfg, sizes, sub, main)
+        flow == Flow.SUB and known_substream_size(camera, cfg, sizes, sub, main)
     ):
-        raise Falha("A resolução do backup não corresponde ao índice de destino.")
-    if flow == Flow.PRINCIPAL and caps[1][1][cfg.struNetPara.byResolution] != sub:
+        raise CameraError("The backup resolution does not match the target index.")
+    if flow == Flow.MAIN and caps[1][1][cfg.struNetPara.byResolution] != sub:
         if not known_substream_size(camera, cfg, caps[1][1], sub, main):
-            raise Falha("Não foi possível validar a resolução do secundário com o novo principal.")
+            raise CameraError("Could not verify the substream resolution with the new main stream size.")
     general, specific = caps[flow][2]
     nodes = general + specific.get(target.index, ())
     rate = kbps(block.dwVideoBitrate)
     rates = parse_limits(nodes) if nodes else None
     if rates and rate is not None and not rates.accepts(rate):
-        raise Falha("O bitrate atual está fora dos limites da resolução solicitada.")
+        raise CameraError("The current bitrate is outside the limits for the requested resolution.")
     limits = sdk_timing(caps, flow, block, False)
     fps, gop = block.dwVideoFrameRate, block.wIntervalFrameI
     if limits.fps is not None and 0 < fps < len(FPS) and FPS[fps] not in limits.fps:
-        raise Falha("O FPS atual não foi anunciado para a resolução solicitada.")
+        raise CameraError("The current FPS is unavailable at the requested resolution.")
     if limits.gop and 1 <= gop < AUTO_GOP and not limits.gop[0] <= gop <= limits.gop[1]:
-        raise Falha("O GOP atual está fora dos limites da resolução solicitada.")
+        raise CameraError("The current GOP is outside the limits for the requested resolution.")
     return rates, limits
 
 
 def report_destination(camera, flow, before, caps, streams, target):
-    """Mostrar os limites anunciados para o destino antes de qualquer gravação."""
+    """Show the advertised limits for the target size before any write."""
     try:
         rates, timing = check_resolution(camera, flow, before, caps, streams, target)
-    except Falha as exc:
-        print(f"  SDK nº {target.index} | troca bloqueada | {exc}")
+    except CameraError as exc:
+        detail(f"SDK index {target.index}", f"Change blocked. {exc}")
         return
-    fps = ", ".join(map(str, timing.fps)) if timing.fps else "sem lista confirmada"
-    gop = f"{timing.gop[0]} a {timing.gop[1]}" if timing.gop else "sem faixa confirmada"
-    print(
-        f"  SDK nº {target.index} ({dimensions(caps[flow][1][target.index])} nominal) | bitrate {rates or 'sem faixa confirmada'} | FPS {fps} | GOP {gop}"
-    )
+    fps = ", ".join(map(str, timing.fps)) if timing.fps else "unconfirmed"
+    gop = f"{timing.gop[0]} to {timing.gop[1]}" if timing.gop else "unconfirmed"
+    nominal = dimensions(caps[flow][1][target.index])
+    detail(f"SDK index {target.index}", f"{nominal} nominal")
+    detail("  Bitrate", rates or "unconfirmed")
+    detail("  FPS options", fps)
+    detail("  GOP range", gop)
 
 
-def report_changes(camera, caps, raw):
-    cfg = Config.from_buffer_copy(raw)
-    for flow in Flow:
-        block = flow.block(cfg)
-        codes = changes_allowed(camera.model, block.byVideoEncType, caps[flow][0])
-        fmt = ", ".join(codec_name(i) for i in codes) or "sem outro codec confirmado"
-        print(f"Troca de codec do {flow.label} | {fmt}")
-        if block.bySmartCodec != 0 or block.byDepthMapEnable == 1:
-            print(f"Fluxo {flow.label} bloqueado por SmartCodec ou modo de profundidade.")
-        if not camera.native and (
-            not camera.profiles[flow][3].isdecimal() or int(camera.profiles[flow][3]) > 1
-        ):
-            print(f"Fluxo {flow.label} bloqueado por possível compartilhamento do encoder.")
+def report_codec(camera, caps, block, flow):
+    codes = changes_allowed(camera.model, block.byVideoEncType, caps[flow][0])
+    fmt = ", ".join(codec_name(i) for i in codes) or "no confirmed alternative"
+    detail("Alternative codec", fmt)
+    if block.bySmartCodec != 0 or block.byDepthMapEnable == 1:
+        note("Changes blocked by SmartCodec or depth mode.")
+    if not camera.native and (
+        not camera.profiles[flow][3].isdecimal() or int(camera.profiles[flow][3]) > 1
+    ):
+        note("Changes blocked because the encoder may be shared.")
 
 
 def proposal(before, flow, target, camera, caps):
@@ -1950,30 +2127,33 @@ def proposal(before, flow, target, camera, caps):
     if aux is not None:
         use_count = aux.profiles[flow][3]
         if not use_count.isdecimal() or int(use_count) > 1:
-            raise Falha("O encoder escolhido pode ser compartilhado por vários perfis.")
+            raise CameraError("Multiple profiles may share the selected encoder.")
     if block.bySmartCodec != 0 or block.byDepthMapEnable == 1:
-        raise Falha(f"Verifique o SmartCodec e o modo de profundidade do fluxo {flow.label}.")
-    # Manter o conteúdo binário do GET, inclusive códigos de FPS desconhecidos.
+        raise CameraError(f"Check SmartCodec and depth mode on the {flow.label}.")
+    # Preserve the binary GET response, including unknown frame rate codes.
     if isinstance(target, Resolution):
         if target.index not in caps[flow][1]:
-            raise Falha("Índice de resolução ausente neste fluxo.")
+            raise CameraError("This stream does not list the requested resolution index.")
         block.byResolution = target.index
     elif isinstance(target, Timing):
         for name, value in target.fields():
             setattr(block, name, value)
     elif isinstance(target, Bitrate):
         if block.byBitrateType not in (0, 1):
-            raise Falha("O SDK não identificou o modo de bitrate como VBR ou CBR.")
+            raise CameraError("The SDK could not identify the bitrate mode as VBR or CBR.")
         block.dwVideoBitrate = target.raw
     else:
         if target not in changes_allowed(camera.model, block.byVideoEncType, caps[flow][0]):
-            raise Falha(
-                f"Troca para {codec_name(target)} sem suporte confirmado no fluxo {flow.label} deste modelo."
+            raise CameraError(
+                f"Support for switching the {flow.label} to {codec_name(target)} is unconfirmed on this model."
             )
         block.byVideoEncType = target
     after = bytes(cfg)
     check_change(before, after, flow, target)
     return after
+
+
+# Backups, restoration and verification
 
 
 def backup(camera, raw, folder, flow, is_rate=False, timing=None, resolution_before=None):
@@ -1983,7 +2163,7 @@ def backup(camera, raw, folder, flow, is_rate=False, timing=None, resolution_bef
         "firmware": camera.firmware,
         "ip": camera.ip,
         "canal": 1,
-        "fluxo": flow.key,
+        "fluxo": flow.backup_key,
         "config_hex": raw.hex(),
         "id_camera": camera.identity,
     }
@@ -1993,8 +2173,9 @@ def backup(camera, raw, folder, flow, is_rate=False, timing=None, resolution_bef
         record.update(versao=4, parametros=timing.names())
     elif is_rate:
         record.update(versao=3, parametro="bitrate")
+    folder.mkdir(mode=0o700, exist_ok=True)
     fd, name = tempfile.mkstemp(
-        prefix=f"ezviz-{camera.ip}-{flow.key}-antes-", suffix=".json", dir=folder
+        prefix=f"ezviz-{camera.ip}-{flow.key}-before-", suffix=".json", dir=folder
     )
     with os.fdopen(fd, "w", encoding="utf8") as out:
         json.dump(record, out, indent=2, ensure_ascii=False)
@@ -2005,16 +2186,16 @@ def backup(camera, raw, folder, flow, is_rate=False, timing=None, resolution_bef
 
 
 def restore_choice(camera, path, before):
-    """Restaurar apenas os parâmetros selecionados. O SET sempre parte do GET atual."""
+    """Restore only the selected fields. Build each SET from the current GET response."""
     try:
         if not path.is_file() or path.stat().st_size > 4096:
-            raise Falha("Backup não encontrado ou de tamanho inesperado.")
+            raise CameraError("Backup missing or unexpected file size.")
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise TypeError
         old = bytes.fromhex(data["config_hex"])
     except (OSError, ValueError, TypeError, KeyError):
-        raise Falha("Não foi possível ler o backup JSON.") from None
+        raise CameraError("Could not read the JSON backup.") from None
     if (
         data.get("modelo") != camera.model
         or data.get("firmware") != camera.firmware
@@ -2023,7 +2204,7 @@ def restore_choice(camera, path, before):
         or len(old) != SIZE
         or Config.from_buffer_copy(old).dwSize != SIZE
     ):
-        raise Falha("O backup não corresponde à câmera, firmware, IP ou canal.")
+        raise CameraError("The backup does not match this camera, firmware, IP or channel.")
     is_rate = data.get("versao") == 3 and data.get("parametro") == "bitrate"
     is_res = data.get("versao") == 5 and data.get("parametro") == "resolucao"
     is_timing = (
@@ -2036,10 +2217,10 @@ def restore_choice(camera, path, before):
         and (is_res or is_rate or (data.get("versao") == 2 and "parametro" not in data))
     ):
         if data.get("id_camera") != camera.identity:
-            raise Falha("Identificação da câmera diferente da registrada no backup.")
+            raise CameraError("The camera identifier differs from the one in the backup.")
         key = data.get("fluxo")
     elif set(data) == {"modelo", "firmware", "ip", "canal", "config_hex"}:
-        # Apenas as versões anteriores de substream omitiram o nome do fluxo.
+        # Only the early substream backups omitted the stream key.
         key = "secundario"
     elif (
         set(data) == {"modelo", "firmware", "ip", "canal", "config_hex", "fluxo"}
@@ -2047,12 +2228,12 @@ def restore_choice(camera, path, before):
     ):
         key = "principal"
     else:
-        raise Falha("Formato de backup desconhecido.")
-    flow = next((f for f in Flow if f.key == key), None)
+        raise CameraError("Unknown backup format.")
+    flow = next((f for f in Flow if f.backup_key == key), None)
     if flow is None or old[flow.field] not in (
         READ_CODECS if is_res or is_rate or is_timing else CODECS
     ):
-        raise Falha("Fluxo ou codec inválido no backup.")
+        raise CameraError("Invalid stream or codec in backup.")
     if is_res:
         dims = data.get("rtsp_antes")
         if (
@@ -2061,39 +2242,35 @@ def restore_choice(camera, path, before):
             or not all(type(v) is int and 0 < v <= 65535 for v in dims)
             or other_changes(before, old, flow, resolution=True)
         ):
-            raise Falha(
-                "Backup de resolução inválido ou outros campos alterados. Confira com --consultar."
+            raise CameraError(
+                "Invalid resolution backup or other fields have changed. Check with --query."
             )
-        print(f"Backup reconhecido. Restaurar apenas a resolução do {flow.label}.")
+        print(f"Backup verified. Restore only the {flow.label} resolution.")
         return flow, Resolution(old[flow.res_field], tuple(dims))
     if is_timing:
         target = before_timing(flow.block(Config.from_buffer_copy(old)), data["parametros"])
         if not target.valid() or other_changes(before, old, flow, timing=target):
-            raise Falha(
-                "Backup inválido ou outros parâmetros mudaram desde a cópia. Verifique com --consultar."
-            )
-        print(
-            f"Backup reconhecido. Restaurar {', '.join(target.names()).upper()} do fluxo {flow.label}."
-        )
+            raise CameraError("Invalid backup or other settings have changed. Check with --query.")
+        print(f"Backup verified. Restore {', '.join(target.names()).upper()} on the {flow.label}.")
         return flow, target
     if is_rate:
         rate = read_rate(old, flow)
         if rate.value is None:
-            raise Falha("Bitrate inválido no backup.")
+            raise CameraError("Invalid bitrate in backup.")
         if other_changes(before, old, flow, True):
-            raise Falha(
-                "Outros parâmetros mudaram desde o backup. Consulte a câmera e use --bitrate diretamente."
+            raise CameraError(
+                "Other settings have changed since the backup. Check the camera and use --bitrate directly."
             )
-        print(f"Backup reconhecido. Restaurar somente o bitrate do fluxo {flow.label}.")
+        print(f"Backup verified. Restore only the {flow.label} bitrate.")
         return flow, rate
     noncodec = [
         i for i in range(SIZE) if old[i] != before[i] and i not in (flow.field, flow.other.field)
     ]
     if noncodec:
-        raise Falha(
-            "Outros parâmetros mudaram desde o backup. Consulte a câmera e escolha o codec diretamente."
+        raise CameraError(
+            "Other settings have changed since the backup. Check the camera and select the codec directly."
         )
-    print(f"Backup reconhecido. Restaurar somente o codec do fluxo {flow.label}.")
+    print(f"Backup verified. Restore only the {flow.label} codec.")
     return flow, old[flow.field]
 
 
@@ -2110,10 +2287,10 @@ def other_changes(current, expected, flow, is_rate=False, timing=None, resolutio
     if current[:4] != expected[:4]:
         changes.append("dwSize")
     for title, desc in (
-        ("principal", Config.struNormHighRecordPara),
-        ("reservado", Config.struRes),
-        ("evento", Config.struEventRecordPara),
-        ("secundário", Config.struNetPara),
+        ("main", Config.struNormHighRecordPara),
+        ("reserved", Config.struRes),
+        ("event", Config.struEventRecordPara),
+        ("sub", Config.struNetPara),
     ):
         for name, kind in Stream._fields_:
             pos = desc.offset + getattr(Stream, name).offset
@@ -2124,29 +2301,29 @@ def other_changes(current, expected, flow, is_rate=False, timing=None, resolutio
 
 
 def verify_sdk_gop(sdk, camera, before, after, flow, timing, err):
-    """Uma única gravação, seguida apenas de leituras do canal e da identidade."""
+    """Write once, then only read the channel and device identity."""
     for delay in (3, 6):
         time.sleep(delay)
         try:
             if not camera.unchanged(sdk):
-                print("Identidade da câmera alterada durante a releitura.")
+                print("The camera identity changed during verification.")
                 break
             current = sdk.read()
-        except Falha as exc:
+        except CameraError as exc:
             print(exc)
             continue
         describe(current)
         if current == after:
-            print(f"GOP confirmado no SDK | {flow.label} | {timing.gop} quadros.")
-            print("Outros 114 bytes do canal preservados. O intervalo efetivo do vídeo não foi medido.")
+            success(f"GOP confirmed by SDK  |  {flow.label}  |  {gop_label(timing.gop)} frames")
+            print("All other 114 channel bytes match. The actual video interval was not measured.")
             return 0
         extra = other_changes(current, after, flow, timing=timing)
         if extra:
-            print("A câmera alterou outros campos do SDK. Confira", ", ".join(extra))
+            warn("The camera changed other SDK fields. Check " + ", ".join(extra))
             break
         if current == before and err is not None:
-            print("SDK ainda informa o GOP anterior.")
-    print("Ajuste não confirmado. Não repita a gravação. Confira com --somente-sdk --consultar.")
+            print("The SDK still reports the previous GOP.")
+    warn("Change unconfirmed. Do not repeat the write. Check with --sdk-only --query.")
     return 5
 
 
@@ -2163,54 +2340,54 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False, timin
         try:
             current = sdk.read()
             describe(current)
-        except Falha as exc:
+        except CameraError as exc:
             print(exc)
-        streams = camera.streams()
+        streams = camera.streams(header=current is None)
         if current is not None:
             extra = other_changes(current, after, flow, is_rate, timing, resolution)
             if extra:
-                print("A câmera alterou outros campos do SDK. Confira", ", ".join(extra))
+                warn("The camera changed other SDK fields. Check " + ", ".join(extra))
                 break
             if current[flow.field] not in (before[flow.field], target):
-                print("O SDK retornou um codec inesperado para o fluxo escolhido.")
+                print("The SDK returned an unexpected codec for the selected stream.")
                 break
         if streams[flow.other] and streams[flow.other] != original[flow.other]:
-            print(f"Atenção! O RTSP do fluxo {flow.other.label} mudou.")
+            warn(f"The RTSP format of the {flow.other.label} changed.")
             break
         if resolution:
             if current == after and streams == tuple(expected):
-                print(f"Resolução confirmada no SDK e RTSP | {flow.label} | {video(streams[flow])}")
-                print("Outro fluxo e demais campos do SDK preservados.")
+                success(
+                    f"Resolution confirmed by SDK and RTSP  |  {flow.label}  |  {video(streams[flow])}"
+                )
+                print("The other stream and all remaining SDK fields are unchanged.")
                 return 0
             continue
         if streams[flow] and streams[flow][1] != original[flow][1]:
-            print(f"Atenção! A resolução efetiva do fluxo {flow.label} mudou.")
+            warn(f"The actual resolution of the {flow.label} changed.")
             break
         if timing:
             if current == after and streams == original:
-                print(f"Ajuste confirmado no SDK | {flow.label} | {' e '.join(timing.names()).upper()}")
-                print(
-                    "Demais campos do SDK preservados. Codecs e resoluções dos dois fluxos RTSP mantidos."
+                success(
+                    f"Timing confirmed by SDK  |  {flow.label}  |  {' + '.join(timing.names()).upper()}"
                 )
+                print("Other SDK fields and both RTSP codecs and resolutions are unchanged.")
                 return 0
         elif is_rate:
-            # O firmware pode trocar um índice pelo DWORD personalizado equivalente.
+            # Firmware may replace an index with an equivalent custom DWORD.
             if (
                 current is not None
                 and read_rate(current, flow).value == read_rate(after, flow).value
                 and streams == original
             ):
-                print(
-                    f"Bitrate confirmado no SDK | {flow.label} em {read_rate(current, flow).value} kbps"
+                success(
+                    f"Bitrate confirmed by SDK  |  {flow.label}  |  {read_rate(current, flow).value} kbps"
                 )
-                print(
-                    "Demais campos do SDK preservados. Codecs e resoluções dos dois fluxos RTSP mantidos."
-                )
+                print("Other SDK fields and both RTSP codecs and resolutions are unchanged.")
                 return 0
         elif current == after and streams == tuple(expected):
-            print(f"Troca confirmada no SDK e no RTSP | {flow.label} em {video(streams[flow])}")
+            success(f"Codec confirmed by SDK and RTSP  |  {flow.label}  |  {video(streams[flow])}")
             print(
-                f"Fluxo {flow.other.label} mantido em {video(streams[flow.other])}. Demais campos do SDK preservados."
+                f"The {flow.other.label} remains at {video(streams[flow.other])}. Other SDK fields are unchanged."
             )
             return 0
     if resolution and current == after:
@@ -2219,49 +2396,52 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False, timin
             and streams[flow.other] == original[flow.other]
             and streams[flow][0] == original[flow][0]
         ):
-            print(
-                f"Índice SDK nº {resolution.index} confirmado | RTSP observado {dimensions(streams[flow][1])} | esperado {dimensions(resolution.expected)}."
-            )
-            print("Demais campos do SDK, codecs e outro fluxo preservados.")
+            detail("Confirmed SDK index", resolution.index)
+            detail("Observed RTSP size", dimensions(streams[flow][1]))
+            detail("Expected RTSP size", dimensions(resolution.expected))
+            print("Other SDK fields, both codecs and the other stream are unchanged.")
         print(
-            f"O SDK mostra o índice solicitado, mas o RTSP não confirmou {dimensions(resolution.expected)} com o outro fluxo preservado."
+            f"The SDK shows the requested index. RTSP could not confirm {dimensions(resolution.expected)} with the other stream unchanged."
         )
     elif not is_rate and not timing and current == after and streams == original:
-        print("O SDK mostra o novo codec. O RTSP ainda mostra o anterior.")
-        print("Se persistir, pode ser necessário reiniciar a câmera em uma janela de manutenção.")
+        print("The SDK shows the new codec. RTSP still shows the previous codec.")
+        print("If this persists, you may need to restart the camera during a maintenance window.")
     elif current == before and streams == original and err is not None:
-        print("Nenhuma alteração observada após o erro do SDK.")
+        print("No change observed after the SDK error.")
     else:
-        print("Não foi possível confirmar a troca com todos os demais parâmetros preservados.")
-    print("Não repita a gravação. Use --consultar para conferir.")
+        print("Could not verify the change with all other settings preserved.")
+    warn("Do not repeat the write. Check with --query.")
     return 5
+
+
+# Command-line and interactive input
 
 
 def parse_flow(value):
     key = value.strip().casefold().replace("á", "a")
     for f in Flow:
-        if f.key == key:
+        if key in (f.key, f.backup_key, f.label):
             return f
-    raise argparse.ArgumentTypeError("use principal ou secundario")
+    raise argparse.ArgumentTypeError("use main or sub")
 
 
 def parse_codec(value):
     code = {"H264": H264, "H.264": H264, "H265": H265, "H.265": H265}.get(value.strip().upper())
     if code is None:
-        raise argparse.ArgumentTypeError("use H264 ou H265")
+        raise argparse.ArgumentTypeError("use H264 or H265")
     return code
 
 
 def parse_resolution(value):
     match = re.fullmatch(r"([1-9][0-9]{0,4})[xX×]([1-9][0-9]{0,4})", value.strip())
     if not match:
-        raise argparse.ArgumentTypeError("informe largura x altura, por exemplo 1280x720")
+        raise argparse.ArgumentTypeError("enter WIDTHxHEIGHT, for example 1280x720")
     return tuple(map(int, match.groups()))
 
 
 def parse_rate(value):
     if not re.fullmatch(r"[0-9]{1,10}", value.strip()) or not 16 <= int(value) <= 0x7FFFFFFD:
-        raise argparse.ArgumentTypeError("informe o bitrate em kbps inteiros, por exemplo 768")
+        raise argparse.ArgumentTypeError("enter the bitrate in whole kbps, for example 768")
     return int(value)
 
 
@@ -2271,139 +2451,288 @@ def parse_fps(value):
         for code, fps in enumerate(FPS[1:], 1):
             if Decimal(str(fps)) == Decimal(text):
                 return code
-    raise argparse.ArgumentTypeError("use um FPS numérico compatível com o SDK, por exemplo 10 ou 15")
+    raise argparse.ArgumentTypeError(
+        "enter a numeric frame rate supported by the SDK, for example 10 or 15"
+    )
 
 
 def parse_gop(value):
     if not re.fullmatch(r"[0-9]{1,5}", value.strip()) or not 1 <= int(value) <= 0xFFFD:
-        raise argparse.ArgumentTypeError("use um GOP inteiro positivo em quadros, por exemplo 20")
+        raise argparse.ArgumentTypeError("enter a positive whole number of frames, for example 20")
     return int(value)
 
 
-def choose(prompt, parser, values):
+def choose(prompt, parser, values=()):
+    choices = {str(number): value for number, value in enumerate(values, 1)}
     while True:
-        answer = input(prompt).strip()
+        answer = input(prompt_text(prompt)).strip()
         if not answer or answer == "0":
             return None
-        if answer in tuple(str(i + 1) for i in range(len(values))):
-            return values[int(answer) - 1]
+        if answer in choices:
+            return choices[answer]
         try:
             return parser(answer)
         except argparse.ArgumentTypeError as exc:
-            print(f"Opção inválida. {exc}.")
+            warn(f"Invalid choice. {exc}.")
+
+
+def choose_stream(before, original):
+    heading("Choose a stream")
+    cfg = Config.from_buffer_copy(before)
+    rows = []
+    for flow in Flow:
+        block = flow.block(cfg)
+        current = video(original[flow]) if original else codec_name(block.byVideoEncType)
+        rows.append(
+            (
+                flow.label.capitalize(),
+                current,
+                f"{fps_label(block.dwVideoFrameRate)} fps",
+                f"GOP {gop_label(block.wIntervalFrameI)}",
+            )
+        )
+    if shutil.get_terminal_size().columns < 56:
+        rows = [(name, f"{current}\n{fps}, {gop}") for name, current, fps, gop in rows]
+    table(rows, numbered=True)
+    return choose("Stream", parse_flow, tuple(Flow))
+
+
+def choose_setting(flow, current, before):
+    block = flow.block(Config.from_buffer_copy(before))
+    heading(f"Choose a setting for the {flow.label} ({video(current)})")
+    settings = (
+        (H264, "Codec", "H.264"),
+        (H265, "Codec", "H.265"),
+        ("bitrate", "Bitrate", f"Now {kbps(block.dwVideoBitrate) or '?'} kbps ({mode_name(block)})"),
+        ("fps", "Frame rate", f"Now {fps_label(block.dwVideoFrameRate)} fps"),
+        ("gop", "GOP", f"Now {gop_label(block.wIntervalFrameI)} frames between I-frames"),
+        ("both", "FPS and GOP", "Change both together"),
+        ("resolution", "Resolution", f"Now {dimensions(current[1])}"),
+    )
+    table(
+        [(label, value + (" (active)" if key == current[0] else "")) for key, label, value in settings],
+        numbered=True,
+    )
+    return choose("Setting", parse_codec, tuple(key for key, _, _ in settings))
 
 
 def prepare_video(camera, before, caps, args, restore):
+    heading("Video streams")
     original = camera.native_streams() if camera.native else camera.streams()
+    codecs, indices = [], []
     for f in Flow:
         formats, choices = caps[f][:2]
-        fmt = ", ".join(codec_name(i) for i in sorted(formats))
+        codecs.append(", ".join(codec_name(i) for i in sorted(formats)))
         dims = ", ".join(f"{k}={w}x{h}" for k, (w, h) in sorted(choices.items()))
-        print(f"Opções do {f.label} | {fmt} | índices nominais do SDK {dims or 'não informados'}")
+        indices.append(dims or "unavailable")
+    stream_table([("SDK codecs", *codecs), ("Nominal SDK indices", *indices)], header=False)
     try:
         validate_streams(camera, before, original, caps)
     except UnknownSubstreamSize:
         if not h_substream_recovery(camera, before, caps, original):
             raise
-        print("Secundário | SDK nº 1 (352x240 nominal) | RTSP observado", dimensions(original[1][1]))
-        # restore_choice já exigiu o mesmo identificador, modelo, firmware, IP,
-        # canal e todos os 115 bytes fora do índice de resolução secundário.
+        detail("Substream SDK index", "1 (352x240 nominal)")
+        detail("Observed RTSP size", dimensions(original[1][1]))
+        # restore_choice already matched the identifier, model, firmware, IP,
+        # channel and all 115 bytes outside the substream resolution index.
         if not (
             restore
             and isinstance(restore[1], Resolution)
-            and restore == (Flow.SECUNDARIO, Resolution(3, H_SUB_RTSP[3]))
+            and restore == (Flow.SUB, Resolution(3, H_SUB_RTSP[3]))
         ):
             print(
-                "Tamanho sem correspondência confirmada. Apenas a restauração do índice 3 com o backup de resolução original é permitida."
+                "Unrecognized size. Only index 3 can be restored using the original resolution backup."
             )
             print(
-                "Use --voltar ARQUIVO.json com a cópia anterior à troca, sem --fluxo, --resolucao ou --aplicar."
+                "Use --restore FILE.json with the original backup. Omit --stream, --resolution and --apply."
             )
-            if args.consultar or (not args.aplicar and args.fluxo is None and restore is None):
-                print("Consulta parcial. Nenhuma gravação.")
+            if args.query or (not args.apply and args.stream is None and restore is None):
+                print("Partial query. No changes sent.")
                 return None
             raise
-        print(
-            "Recuperação do secundário com backup conferido. Somente o retorno ao índice 3 será proposto."
-        )
+        print("Substream recovery with a verified backup. Only a return to index 3 will be proposed.")
     camera.binding = (before, original, caps)
     if camera.onvif is not None:
         validate_streams(camera.onvif, *camera.binding)
     for f in Flow:
         alternatives = show_resolutions(camera, f, before, caps, original)
-        if args.consultar:
+        if args.query:
             for destination in alternatives.values():
                 report_destination(camera, f, before, caps, original, destination)
     return original
 
 
+def select_resolution(camera, flow, before, caps, original, target, size):
+    """Resolve menu choices, sizes and saved indices with the same checks."""
+    active = before[flow.res_field]
+    current = original[flow][1]
+    if not isinstance(target, Resolution):
+        options = resolution_options(camera, flow, before, caps, original)
+        if size is None:
+            if not options:
+                print(f"No alternative resolution for the {flow.label}. No changes sent.")
+                return None
+            heading(f"Choose a resolution for the {flow.label}")
+            table([(resolution_label(size, alt),) for size, alt in options.items()], numbered=True)
+            size = choose("Resolution number or size", parse_resolution, tuple(options))
+            if size is None:
+                print("Canceled. No changes sent.")
+                return None
+        if size == current:
+            print(f"The {flow.label} already delivers {dimensions(current)} over RTSP. No changes sent.")
+            return None
+        if size == caps[flow][1][active]:
+            raise CameraError(
+                f"{dimensions(size)} is the label for active index {active}. RTSP delivers {dimensions(current)}. No changes sent."
+            )
+        matches = [t for label, t in options.items() if size in (label, t.expected)]
+        if len(matches) != 1:
+            raise CameraError(
+                "The size has no unique alternative index or conflicts with the other stream. No changes sent."
+            )
+        target = matches[0]
+    if target.index == active:
+        if current != target.expected:
+            raise CameraError(
+                "The index is active, but the RTSP size differs from the backup. No changes sent."
+            )
+        print("Resolution already restored. No changes sent.")
+        return None
+    check_resolution(camera, flow, before, caps, original, target)
+    return target
+
+
+def choose_timing(keys):
+    fps = gop = None
+    if "fps" in keys:
+        fps = choose("New frame rate (fps)", parse_fps)
+        if fps is None:
+            return None
+    if "gop" in keys:
+        gop = choose("New GOP (frames)", parse_gop)
+        if gop is None:
+            return None
+    return Timing(fps, gop)
+
+
+def describe_proposal(camera, flow, before, caps, original, target):
+    """Show the verified proposal before requesting confirmation."""
+    heading(f"Proposed change  |  {camera.ip}  |  {flow.label}")
+    block = flow.block(Config.from_buffer_copy(before))
+    if isinstance(target, Resolution):
+        active = block.byResolution
+        current = original[flow][1]
+        nominal = caps[flow][1][target.index]
+        if nominal != target.expected:
+            detail("Target", resolution_label(nominal, target))
+            note("Confirm using the RTSP size.")
+        changes(
+            ("Expected RTSP size", dimensions(current), dimensions(target.expected)),
+            ("SDK index", active, target.index),
+        )
+        show_sdk_fields([f"{flow.attr}.byResolution"])
+        note(
+            f"Keep {codec_name(block.byVideoEncType)}, {fps_label(block.dwVideoFrameRate)} fps, "
+            f"{read_rate(before, flow).value or '?'} kbps ({mode_name(block)}) and GOP {gop_label(block.wIntervalFrameI)}."
+        )
+        note("Firmware may change the size or other settings. Both streams will be checked.")
+    elif isinstance(target, Timing):
+        if original is None:
+            detail("Codec", codec_name(block.byVideoEncType))
+            detail("SDK resolution index", block.byResolution)
+            note(
+                f"Keep {fps_label(block.dwVideoFrameRate)} fps, {read_rate(before, flow).value or '?'} kbps ({mode_name(block)}) and the {flow.other.label} unchanged."
+            )
+        else:
+            detail("Current RTSP format", video(original[flow]))
+        describe_timing(flow, block, target)
+    elif isinstance(target, Bitrate):
+        changes(("Bitrate", read_rate(before, flow).value, f"{target.value} kbps ({mode_name(block)})"))
+        if block.byBitrateType == 0:
+            note("With VBR, actual bandwidth varies with the scene.")
+        note(f"Keep {video(original[flow])}, rate control, quality, FPS, GOP and audio.")
+        note(f"Only {flow.attr}.dwVideoBitrate can change in the 116-byte block.")
+    else:
+        changes(("Codec", codec_name(before[flow.field]), codec_name(target)))
+        note(f"Keep {dimensions(original[flow][1])}, FPS, bitrate, GOP, audio and all other settings.")
+        note(f"Only {flow.attr}.byVideoEncType changes (1 of 116 bytes on channel 1).")
+    if original is not None:
+        note(f"Keep the {flow.other.label} at {video(original[flow.other])}.")
+
+
+def show_restore_command(camera, args, path):
+    command = ["python", sys.argv[0], camera.ip, "--sdk", str(args.sdk)]
+    if args.sdk_only:
+        command.append("--sdk-only")
+    elif args.no_onvif:
+        command.append("--no-onvif")
+    if args.experimental_gop:
+        command.append("--experimental-gop")
+    print("To restore after verification, run this command from the same directory.", flush=True)
+    print(shlex.join([*command, "--restore", str(path)]), flush=True)
+
+
 def operate(sdk, camera, folder, args):
+    """Read and validate the camera, preview one change and write only after confirmation."""
     before = sdk.read()
     describe(before)
     caps = sdk.abilities()
-    restore = restore_choice(camera, args.voltar, before) if args.voltar is not None else None
-    if args.somente_sdk:
+    restore = restore_choice(camera, args.restore, before) if args.restore is not None else None
+    if args.sdk_only:
         check_sdk_channel(camera, before, caps)
-        print("Somente SDK | GOP do canal 1 | sem ONVIF, RTSP ou ffprobe.")
+        heading("SDK only  |  Channel 1 GOP  |  ONVIF, RTSP and ffprobe disabled")
         if restore and (not isinstance(restore[1], Timing) or restore[1].names() != ["gop"]):
-            raise Falha("--somente-sdk aceita apenas backup exclusivo de GOP.")
-        if not args.aplicar and restore is None and args.fluxo is None:
+            raise CameraError("--sdk-only requires a GOP-only backup.")
+        if not args.apply and restore is None and args.stream is None:
             show_sdk_gop(camera, before, caps)
-            print("Somente consulta. Nenhuma gravação.")
+            success("Read-only check complete. No changes sent.")
             return 0
         original = None
     else:
         original = prepare_video(camera, before, caps, args, restore)
         if original is None:
             return 2
-        if args.medir_gop:
-            block = args.fluxo.block(Config.from_buffer_copy(before))
-            print("Somente medição. Nenhuma gravação.")
-            return 0 if camera.measure_gop(args.fluxo, block) else 4
-        if not args.aplicar and args.voltar is None and args.fluxo is None:
-            if args.consultar:
-                report_changes(camera, caps, before)
+        if args.measure_gop:
+            block = args.stream.block(Config.from_buffer_copy(before))
+            print("Read-only measurement. No changes will be sent.")
+            return 0 if camera.measure_gop(args.stream, block) else 4
+        if not args.apply and args.restore is None and args.stream is None:
+            if args.query:
                 show_rates(camera, before, caps, original)
-                print("Fluxos identificados. A aceitação de cada ajuste depende do firmware.")
-            print("Somente consulta. Nenhuma gravação.")
+                print("Streams identified. Firmware determines which changes the camera accepts.")
+            success("Read-only check complete. No changes sent.")
             return 0
         if (
-            args.aplicar
-            and args.sem_onvif
+            args.apply
+            and args.no_onvif
             and all(
-                item is None for item in (args.codec, args.bitrate, args.fps, args.gop, args.resolucao)
+                item is None for item in (args.codec, args.bitrate, args.fps, args.gop, args.resolution)
             )
         ):
-            # Mostrar as opções no próprio menu sem login extra nem consultas ONVIF.
-            report_changes(camera, caps, before)
+            # Show available settings without another login or an ONVIF request.
             show_rates(camera, before, caps, original)
-    flow, target, requested = args.fluxo, args.codec, args.bitrate
+    flow, target, requested = args.stream, args.codec, args.bitrate
     if restore is not None:
         flow, target = restore
-        if args.gop_experimental and (not isinstance(target, Timing) or target.names() != ["gop"]):
-            raise Falha("--gop-experimental exige um backup exclusivo de GOP.")
+        if args.experimental_gop and (not isinstance(target, Timing) or target.names() != ["gop"]):
+            raise CameraError("--experimental-gop requires a GOP-only backup.")
         if isinstance(target, Bitrate):
             requested = target.value
     if flow is None:
-        flow = choose("Fluxo [1] principal  [2] secundário  [Enter] sair > ", parse_flow, tuple(Flow))
+        flow = choose_stream(before, original)
     if flow is None:
-        print("Cancelado. Nenhuma gravação.")
+        print("Canceled. No changes sent.")
         return 0
     if args.fps is not None or args.gop is not None:
         target = Timing(args.fps, args.gop)
-    if args.resolucao is not None:
+    if args.resolution is not None:
         target = "resolution"
-    if args.somente_sdk and target is None:
+    if args.sdk_only and target is None:
         target = "gop"
     if target is None and requested is None:
-        print(f"Fluxo {flow.label} | atual {video(original[flow])}")
-        target = choose(
-            "Ajuste [1] H.264  [2] H.265  [3] Bitrate  [4] FPS  [5] GOP  [6] FPS e GOP  [7] Resolução  [Enter] sair > ",
-            parse_codec,
-            (*CODECS, "bitrate", "fps", "gop", "both", "resolution"),
-        )
+        target = choose_setting(flow, original[flow], before)
         if target is None:
-            print("Cancelado. Nenhuma gravação.")
+            print("Canceled. No changes sent.")
             return 0
 
     timing = None
@@ -2411,66 +2740,11 @@ def operate(sdk, camera, folder, args):
     resolution = None
     is_rate = requested is not None or target == "bitrate"
     if isinstance(target, Resolution) or target == "resolution":
-        active = before[flow.res_field]
-        current = original[flow][1]
-        if not isinstance(target, Resolution):
-            options = resolution_options(camera, flow, before, caps, original)
-            size = args.resolucao
-            if size is None:
-                if not options:
-                    print(f"Sem alternativa de resolução para o {flow.label}. Nenhuma gravação.")
-                    return 0
-                print(
-                    "Resoluções do",
-                    flow.label,
-                    "|",
-                    "  ".join(
-                        f"[{i}] {resolution_label(s, t)}" for i, (s, t) in enumerate(options.items(), 1)
-                    ),
-                )
-                size = choose(
-                    "Escolha o número ou o tamanho [Enter] sair > ", parse_resolution, tuple(options)
-                )
-                if size is None:
-                    print("Cancelado. Nenhuma gravação.")
-                    return 0
-            if size == current:
-                print(f"O RTSP do {flow.label} já entrega {dimensions(current)}. Nenhuma gravação.")
-                return 0
-            if size == caps[flow][1][active]:
-                raise Falha(
-                    f"{dimensions(size)} é o rótulo do índice {active} já ativo. O RTSP entrega {dimensions(current)}. Nenhuma gravação."
-                )
-            matches = [t for label, t in options.items() if size in (label, t.expected)]
-            if len(matches) != 1:
-                raise Falha(
-                    "Tamanho sem índice alternativo único para este fluxo ou incompatível com as dimensões do outro fluxo. Nenhuma gravação."
-                )
-            target = matches[0]
-        if target.index == active:
-            if current != target.expected:
-                raise Falha("O índice já está ativo, mas o RTSP difere do backup. Nenhuma gravação.")
-            print("Resolução já restaurada. Nenhuma gravação.")
+        resolution = select_resolution(camera, flow, before, caps, original, target, args.resolution)
+        if resolution is None:
             return 0
-        resolution = target
-        check_resolution(camera, flow, before, caps, original, resolution)
-        after = proposal(before, flow, resolution, camera, caps)
+        target = resolution
         answer = dimensions(resolution.expected).upper()
-        nominal = caps[flow][1][resolution.index]
-        if nominal != resolution.expected:
-            print(f"Destino | {resolution_label(nominal, resolution)}. Confirme pelo tamanho RTSP.")
-        print(
-            f"Proposta para {camera.ip} | {flow.label} | RTSP {dimensions(current)} → {dimensions(resolution.expected)} (esperado)"
-        )
-        print(f"Alterar apenas {flow.attr}.byResolution | SDK nº {active} → nº {resolution.index}.")
-        block = flow.block(Config.from_buffer_copy(before))
-        print(
-            f"Manter {codec_name(block.byVideoEncType)}, {fps_label(block.dwVideoFrameRate)} fps, "
-            f"{read_rate(before, flow).value or '?'} kbps ({mode_name(block)}) e GOP {gop_label(block.wIntervalFrameI)}."
-        )
-        print(
-            "O firmware pode entregar outro tamanho ou ajustar outros parâmetros. A releitura verificará os dois fluxos."
-        )
     elif isinstance(target, Timing) or target in ("fps", "gop", "both"):
         block = flow.block(Config.from_buffer_copy(before))
         keys = (
@@ -2479,141 +2753,110 @@ def operate(sdk, camera, folder, args):
             else (["fps", "gop"] if target == "both" else [target])
         )
         requested_fps = target.fps if isinstance(target, Timing) else None
-        effective = None if args.somente_sdk else original[flow][1]
+        effective = None if args.sdk_only else original[flow][1]
         options = timing_limits(camera, flow, block, caps, effective, keys, requested_fps)
-        options.display(flow)
+        heading(f"{flow.label.capitalize()} timing")
+        options.display()
         if "gop" in keys and gop_read_only(caps, flow, block):
-            raise Falha("O SDK marcou o GOP como somente leitura neste fluxo.")
+            raise CameraError("The SDK marks GOP as read-only on this stream.")
         h_trial = keys == ["gop"] and native_gop_trial(camera, flow, block, caps, options)
         if h_trial:
-            print(
-                f"GOP atual do {flow.label} | {block.wIntervalFrameI} quadros. O SDK não anunciou a faixa."
-            )
-        if args.somente_sdk and keys != ["gop"]:
-            raise Falha("Somente o GOP pode ser ajustado neste modo.")
+            detail("Current GOP", f"{block.wIntervalFrameI} frames. The SDK did not report a range.")
+        if args.sdk_only and keys != ["gop"]:
+            raise CameraError("Only GOP can be changed in this mode.")
         if not isinstance(target, Timing):
-            fps = gop = None
-            if target in ("fps", "both"):
-                fps = choose("Novo FPS [Enter] sair > ", parse_fps, ())
-                if fps is None:
-                    print("Cancelado. Nenhuma gravação.")
-                    return 0
-            if target in ("gop", "both"):
-                gop = choose("Novo GOP em quadros [Enter] sair > ", parse_gop, ())
-                if gop is None:
-                    print("Cancelado. Nenhuma gravação.")
-                    return 0
-            target = Timing(fps, gop)
+            target = choose_timing(keys)
+            if target is None:
+                print("Canceled. No changes sent.")
+                return 0
         answer = target.confirmation()
         timing = target.differences(block)
         if not timing.fields():
-            print(f"O fluxo {flow.label} já está com os valores solicitados. Nenhuma gravação.")
+            print(f"The {flow.label} already uses these settings. No changes sent.")
             return 0
         if not before_timing(block, timing.names()).valid():
-            raise Falha(
-                "Valor atual de FPS ou GOP desconhecido. Não foi possível garantir a restauração do campo escolhido."
+            raise CameraError(
+                "Unknown current FPS or GOP. A safe restore of the selected field cannot be guaranteed."
             )
-        trial = h_trial or args.gop_experimental
+        trial = h_trial or args.experimental_gop
         if trial:
             if options.gop is not None:
-                options.validate(timing, args.voltar is not None)
-                raise Falha(
-                    "Há limites de GOP informados. Retire --gop-experimental e use o modo normal."
+                options.validate(timing, args.restore is not None)
+                raise CameraError(
+                    "GOP limits are available. Remove --experimental-gop to use standard mode."
                 )
             if (
                 timing.names() != ["gop"]
                 or not 1 <= timing.gop < AUTO_GOP
                 or not experimental_gop_available(camera, flow, block, caps, options)
             ):
-                raise Falha("GOP experimental indisponível para esta câmera, firmware ou configuração.")
-            if not h_trial and args.voltar is None and timing.gop >= block.wIntervalFrameI:
-                raise Falha(
-                    "O teste sem faixa permite somente reduzir o GOP. Para restaurar, use --voltar com a cópia."
+                raise CameraError(
+                    "Experimental GOP is unavailable for this camera, firmware or configuration."
                 )
-            print("GOP experimental | sem faixa anunciada. O firmware pode recusar ou ajustar o valor.")
+            if not h_trial and args.restore is None and timing.gop >= block.wIntervalFrameI:
+                raise CameraError(
+                    "This trial can only reduce the GOP. Use --restore with the backup to undo it."
+                )
+            warn("Experimental GOP without a reported range. Firmware may reject or adjust the value.")
             if h_trial:
                 print(
-                    f"Para voltar ao valor atual, selecione GOP {block.wIntervalFrameI} no mesmo modo."
+                    f"To return to the current value, choose GOP {block.wIntervalFrameI} in the same mode."
                 )
             else:
-                print("Para desfazer, use --voltar com o backup e --gop-experimental.")
+                print("To undo this change, use --restore with the backup and --experimental-gop.")
         else:
-            options.validate(timing, args.voltar is not None)
-        if trial or args.somente_sdk:
+            options.validate(timing, args.restore is not None)
+        if trial or args.sdk_only:
             answer = f"GOP {gop_label(timing.gop)}"
         target = timing
-        after = proposal(before, flow, target, camera, caps)
-        if args.somente_sdk:
-            print(
-                f"Proposta para {camera.ip} | {flow.label} | {codec_name(block.byVideoEncType)} | resolução SDK nº {block.byResolution}"
-            )
-            print(
-                f"Manter {fps_label(block.dwVideoFrameRate)} fps, {read_rate(before, flow).value or '?'} kbps ({mode_name(block)}) e o fluxo {flow.other.label}."
-            )
-        else:
-            print(f"Proposta para {camera.ip} | {flow.label} | {video(original[flow])}")
-        describe_timing(flow, block, timing)
     elif is_rate:
         old = read_rate(before, flow)
         if old.value is None:
-            raise Falha(
-                "Bitrate atual automático ou desconhecido. Não é possível restaurá-lo com segurança."
+            raise CameraError(
+                "The current bitrate is automatic or unknown. It cannot be restored safely."
             )
         if old.value == requested:
-            print(f"O fluxo {flow.label} já está em {requested} kbps. Nenhuma gravação.")
+            print(f"The {flow.label} is already at {requested} kbps. No changes sent.")
             return 0
         block = flow.block(Config.from_buffer_copy(before))
         source, limits = rate_limits(camera, flow, block, caps, original[flow][1])
-        print(f"Bitrate do {flow.label} | {mode_name(block)} | opções do {source} | {limits}")
+        heading(f"{flow.label.capitalize()} bitrate")
+        detail("Current bitrate", f"{old.value} kbps ({mode_name(block)})")
+        detail(f"{source} options", limits)
         if requested is None:
-            requested = choose("Novo bitrate em kbps [Enter] sair > ", parse_rate, ())
+            requested = choose("New bitrate (kbps)", parse_rate)
             if requested is None or requested == old.value:
-                print("Nenhuma gravação.")
+                print("No changes sent.")
                 return 0
         if isinstance(target, Bitrate):
             if not limits.accepts(requested):
-                raise Falha("O bitrate do backup está fora dos limites atuais.")
+                raise CameraError("The saved bitrate is outside the current limits.")
         else:
             target = encode_rate(requested, old, limits, source)
-        after = proposal(before, flow, target, camera, caps)
-        print(
-            f"Proposta para {camera.ip} | {flow.label} | {old.value} → {requested} kbps ({mode_name(block)})"
-        )
-        if block.byBitrateType == 0:
-            print("Em VBR, o consumo efetivo varia com a cena.")
-        print(f"Manter {video(original[flow])}, modo de bitrate, qualidade, FPS, GOP e áudio.")
-        print(f"Somente o campo {flow.attr}.dwVideoBitrate pode mudar no bloco de 116 bytes.")
         answer = str(requested)
     else:
         if rtsp_codec(before[flow.field]) == target:
             print(
-                f"O fluxo {flow.label} já está em {codec_name(target)} no SDK e RTSP. Nenhuma gravação."
+                f"The {flow.label} already uses {codec_name(target)} in the SDK and RTSP. No changes sent."
             )
             return 0
-        after = proposal(before, flow, target, camera, caps)
-        print(
-            f"Proposta para {camera.ip} | {flow.label} | {codec_name(before[flow.field])} → {codec_name(target)}"
-        )
-        print(
-            f"Manter {original[flow][1][0]}x{original[flow][1][1]}, FPS, bitrate, GOP, áudio e demais parâmetros."
-        )
-        print(f"Somente {flow.attr}.byVideoEncType muda (1 byte dos 116 do canal 1).")
         answer = "H264" if target == H264 else "H265"
-    if args.somente_sdk:
-        if not isinstance(target, Timing) or target.names() != ["gop"]:
-            raise Falha("Operação fora do modo exclusivo de GOP.")
-    else:
-        print(f"Fluxo {flow.other.label} a preservar | {video(original[flow.other])}")
-    if not args.aplicar and args.voltar is None:
-        print("Prévia. Nenhuma gravação. Para confirmar, acrescente --aplicar.")
+
+    if args.sdk_only and (not isinstance(target, Timing) or target.names() != ["gop"]):
+        raise CameraError("This operation is outside the scope of GOP-only mode.")
+    after = proposal(before, flow, target, camera, caps)
+    describe_proposal(camera, flow, before, caps, original, target)
+    if not args.apply and args.restore is None:
+        success("Preview only. No changes sent. Add --apply to confirm this change.")
         return 0
-    print("A transmissão e a gravação podem ser interrompidas temporariamente.")
-    if input(f"Digite {answer} para gravar uma vez ou Enter para cancelar > ").strip().upper() != answer:
-        print("Cancelado. Nenhuma gravação.")
+    warn("Streaming and recording may stop briefly.")
+    if input(prompt_text(f"Type {answer} to write once")).strip().upper() != answer:
+        print("Canceled. No changes sent.")
         return 0
+    heading("Verifying camera state before writing")
     if (
         not camera.unchanged(sdk)
-        or (not args.somente_sdk and camera.streams() != original)
+        or (not args.sdk_only and camera.streams() != original)
         or sdk.abilities() != caps
         or (is_rate and rate_limits(camera, flow, block, caps, original[flow][1]) != (source, limits))
         or (
@@ -2622,230 +2865,293 @@ def operate(sdk, camera, folder, args):
         )
         or sdk.read() != before
     ):
-        raise Falha("O estado da câmera mudou durante a confirmação. Nenhuma gravação.")
+        raise CameraError("The camera state changed during confirmation. No changes sent.")
     try:
         path = backup(
             camera, before, folder, flow, is_rate, timing, original[flow][1] if resolution else None
         )
     except OSError:
-        raise Falha("Não foi possível salvar o backup na pasta atual. Nenhuma gravação.") from None
-    print(f"Backup antes da troca em {path}", flush=True)
-    if (resolution or trial or args.somente_sdk) and args.voltar is None:
-        command = ["python", sys.argv[0], camera.ip, "--sdk", str(args.sdk)]
-        if args.somente_sdk:
-            command.append("--somente-sdk")
-        elif args.sem_onvif:
-            command.append("--sem-onvif")
-        if args.gop_experimental:
-            command.append("--gop-experimental")
-        print("Para solicitar a restauração depois da conferência, execute na mesma pasta", flush=True)
-        print(shlex.join([*command, "--voltar", str(path)]), flush=True)
-    print("Enviando uma única configuração ao canal 1...", flush=True)
+        raise CameraError("Could not save the backup in backups/. No changes sent.") from None
+    print(f"Backup saved to {path}", flush=True)
+    if (resolution or trial or args.sdk_only) and args.restore is None:
+        show_restore_command(camera, args, path)
+    print("Sending one configuration request to channel 1...", flush=True)
     err = sdk.send(before, after, flow, target)
     if err is not None:
-        print(f"SetDVRConfig retornou erro {err}. Vou apenas reler.")
+        warn(f"SetDVRConfig returned error {err}. Only verification reads will follow.")
     else:
-        print("SDK aceitou o pedido. Aguardando a releitura.")
-    if args.somente_sdk:
+        print("The SDK accepted the request. Waiting for verification...")
+    if args.sdk_only:
         return verify_sdk_gop(sdk, camera, before, after, flow, timing, err)
     result = verify(sdk, camera, before, after, original, flow, err, is_rate, timing, resolution)
     if result == 0 and trial:
-        print("Configuração conferida. A medição seguinte é somente leitura.")
+        print("Configuration verified. The following measurement is read-only.")
         camera.measure_gop(flow, flow.block(Config.from_buffer_copy(after)))
     return result
+
+
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Display only English options while accepting the legacy aliases."""
+
+    def __init__(self, prog):
+        super().__init__(prog, max_help_position=32)
+
+    def add_argument(self, action):
+        if len(action.option_strings) > 1:
+            action = copy(action)
+            count = 2 if action.option_strings[0] == "-h" else 1
+            action.option_strings = action.option_strings[:count]
+        super().add_argument(action)
 
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=HelpFormatter,
         allow_abbrev=False,
         add_help=False,
-        epilog="""Exemplos com o ZIP ou a pasta do SDK oficial da Hikvision
-  %(prog)s 192.0.2.10 --sdk hik.zip --consultar
-  %(prog)s 192.0.2.10 --sdk hik.zip --somente-sdk --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --somente-sdk --fluxo secundario --gop 12 --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --conferir-senha --sem-onvif --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo secundario --medir-gop
-  %(prog)s 192.0.2.20 --sdk hik.zip --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --codec H265 --aplicar
-  %(prog)s 192.0.2.20 --sdk hik.zip --fluxo secundario --codec H264 --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo secundario --bitrate 768 --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --fps 15
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --resolucao 1280x720
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo secundario --gop 20 --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --fluxo principal --fps 15 --gop 30 --aplicar
-  %(prog)s 192.0.2.10 --sdk hik.zip --voltar copia.json
+        epilog="""Examples
+  %(prog)s --sdk hik.zip --query
+  %(prog)s 192.0.2.10 --sdk hik.zip --apply
+  %(prog)s --sdk hik.zip --stream sub --gop 12
+  %(prog)s --sdk hik.zip --sdk-only --stream sub --gop 12 --apply
+  %(prog)s --sdk hik.zip --restore backups/FILE.json
 
-Comece com --consultar em cada revisão da câmera. Sem ONVIF, o SDK precisa
-informar a identidade, o canal único e, por padrão, as opções do parâmetro escolhido.
-Com --aplicar, o programa pergunta pelas opções omitidas.
-Para uma prévia, use --fluxo e o ajuste escolhido, sem --aplicar.
---fps e --gop podem ser usados juntos. As demais opções de ajuste são individuais.
---gop-experimental aceita somente --fluxo e --gop ou --voltar de um GOP isolado.
-Em --somente-sdk, escolha o fluxo e o GOP, sem ONVIF, RTSP ou ffprobe.
-Na H3c e H8c do README sem faixa de GOP, confirme o teste com GOP e o valor.
-Para o menu geral com conferência RTSP, use --sem-onvif --aplicar.
---voltar propõe restaurar apenas os campos do fluxo indicado na cópia.
-A gravação exige confirmação e gera um backup JSON na pasta de execução.
-Não há repetição automática da gravação nem reinicialização da câmera.""",
+Omit IP to select a camera from .env or enter its IP manually.
+Start with --query. To preview a change, use --stream and a setting.
+Each confirmed write creates a private JSON backup in ./backups/.""",
     )
-    parser.add_argument("-h", "--help", "--ajuda", action="help", help="exibir esta ajuda")
+    parser.add_argument("-h", "--help", "--ajuda", action="help", help="show this help and exit")
     parser.add_argument(
-        "--versao",
-        "--version",
-        action="version",
-        version="EZVIZ Codec 2.10",
-        help="exibir a versão e sair",
+        "--version", "--versao", action="version", version=TITLE, help="show the version and exit"
     )
-    parser.add_argument(
+    camera = parser.add_argument_group("Camera and connection")
+    camera.add_argument(
         "ip",
         nargs="?",
         type=ipaddress.IPv4Address,
         metavar="IP",
-        help="IPv4 da câmera, solicitado se omitido",
+        help="camera IPv4 address (skip .env and prompt for the password)",
     )
-    parser.add_argument(
+    camera.add_argument(
         "--sdk",
         type=Path,
         required=True,
-        metavar="PACOTE",
-        help="HCNetSDK Linux64 oficial (ZIP, TAR ou pasta)",
+        metavar="PATH",
+        help="official Linux64 HCNetSDK ZIP, TAR or directory (required)",
     )
-    parser.add_argument(
-        "--fluxo",
-        type=parse_flow,
-        metavar="{principal,secundario}",
-        help="fluxo escolhido (aceita secundário com acento)",
-    )
-    parser.add_argument(
-        "--sem-onvif", action="store_true", help="usar apenas SDK e RTSP, sem consultar o ONVIF"
-    )
-    parser.add_argument(
-        "--somente-sdk",
-        action="store_true",
-        help="consultar, ajustar ou restaurar apenas o GOP com HCNetSDK, sem ONVIF e sem RTSP",
-    )
-    parser.add_argument(
+    camera.add_argument(
+        "--check-password",
         "--conferir-senha",
         action="store_true",
-        help="pedir a senha duas vezes e comparar localmente antes do único login",
+        help="enter the password twice before one login, even with .env",
     )
-    parameter = parser.add_mutually_exclusive_group()
+    camera.add_argument("--no-onvif", "--sem-onvif", action="store_true", help="use SDK and RTSP only")
+    camera.add_argument(
+        "--sdk-only",
+        "--somente-sdk",
+        action="store_true",
+        help="read settings or change and restore GOP without ONVIF, RTSP or ffprobe",
+    )
+
+    actions = parser.add_argument_group("Actions", "Choose one. The default is a basic read-only check.")
+    action = actions.add_mutually_exclusive_group()
+    action.add_argument(
+        "--query",
+        "--consultar",
+        action="store_true",
+        help="inspect both streams and their available settings",
+    )
+    action.add_argument(
+        "--measure-gop",
+        "--medir-gop",
+        action="store_true",
+        help="measure FPS and keyframe spacing over RTSP with --stream",
+    )
+    action.add_argument(
+        "--apply",
+        "--aplicar",
+        action="store_true",
+        help="prompt for missing choices and confirm one change",
+    )
+    action.add_argument(
+        "--restore",
+        "--voltar",
+        type=Path,
+        metavar="FILE.json",
+        help="review and restore settings from a matching backup",
+    )
+
+    settings = parser.add_argument_group("Stream and settings", "Only --fps and --gop can be combined.")
+    settings.add_argument(
+        "--stream",
+        "--fluxo",
+        type=parse_flow,
+        metavar="{main,sub}",
+        help="select the main stream or substream",
+    )
+    parameter = settings.add_mutually_exclusive_group()
     parameter.add_argument(
+        "--resolution",
         "--resolucao",
         "--resolução",
         type=parse_resolution,
-        metavar="LxA",
-        help="resolução nominal ou tamanho RTSP mapeado para um índice alternativo do SDK, por exemplo 1280x720",
+        metavar="WIDTHxHEIGHT",
+        help="nominal or mapped RTSP size, e.g. 1280x720",
     )
     parameter.add_argument(
         "--codec",
         type=parse_codec,
         metavar="{H264,H265}",
-        help="codec de destino (aceita H.264 e H.265)",
+        help="video codec (also accepts H.264 and H.265)",
     )
     parameter.add_argument(
         "--bitrate",
         type=parse_rate,
         metavar="KBPS",
-        help="bitrate de vídeo em kbps, mantendo VBR ou CBR",
+        help="whole kilobits per second, preserving VBR or CBR",
     )
-    parser.add_argument(
-        "--fps", type=parse_fps, metavar="FPS", help="quadros por segundo, mantendo GOP se omitido"
-    )
-    parser.add_argument(
-        "--gop",
-        type=parse_gop,
-        metavar="QUADROS",
-        help="intervalo entre quadros I, mantendo FPS se omitido",
-    )
-    parser.add_argument(
+    settings.add_argument("--fps", type=parse_fps, metavar="FPS", help="frames per second")
+    settings.add_argument("--gop", type=parse_gop, metavar="FRAMES", help="I-frame interval in frames")
+    settings.add_argument(
+        "--experimental-gop",
         "--gop-experimental",
         action="store_true",
-        help="teste explícito de GOP sem faixa nas revisões documentadas. Na C1C, somente reduzir ou restaurar",
-    )
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument(
-        "--medir-gop",
-        action="store_true",
-        help="medir FPS e intervalo entre quadros-chave via RTSP, com --fluxo e sem gravação",
-    )
-    action.add_argument(
-        "--consultar", action="store_true", help="consultar os dois fluxos, sem gravação (padrão)"
-    )
-    action.add_argument("--aplicar", action="store_true", help="escolher e confirmar uma única troca")
-    action.add_argument(
-        "--voltar", type=Path, metavar="COPIA.json", help="desfazer a troca a partir do backup"
+        help="GOP trial without a reported range on documented revisions. C1C permits reduction or restore only.",
     )
     args = parser.parse_args(argv)
     timing = args.fps is not None or args.gop is not None
-    other = args.codec is not None or args.bitrate is not None or args.resolucao is not None
-    if args.somente_sdk:
-        args.sem_onvif = True
-        if other or args.fps is not None or args.medir_gop:
+    other = args.codec is not None or args.bitrate is not None or args.resolution is not None
+    if args.sdk_only:
+        args.no_onvif = True
+        if other or args.fps is not None or args.measure_gop:
             parser.error(
-                "--somente-sdk aceita somente consulta, ajuste ou restauração de GOP, sem medição RTSP"
+                "--sdk-only supports only GOP queries, changes and restores, without RTSP measurement"
             )
     if timing and other:
-        parser.error("use --fps e/ou --gop separadamente de --codec, --resolucao e --bitrate")
+        parser.error("use --fps and/or --gop separately from --codec, --resolution and --bitrate")
     if (
-        args.gop_experimental
-        and args.voltar is None
-        and (args.gop is None or args.fps is not None or args.fluxo is None)
+        args.experimental_gop
+        and args.restore is None
+        and (args.gop is None or args.fps is not None or args.stream is None)
     ):
-        parser.error("--gop-experimental requer --fluxo e apenas --gop, ou --voltar")
-    if args.medir_gop and (args.fluxo is None or timing or other):
-        parser.error("use --medir-gop com --fluxo e sem parâmetros de ajuste")
-    chosen = (args.fluxo is not None, timing or other)
-    if (args.consultar or args.voltar is not None) and any(chosen):
-        parser.error("--consultar e --voltar não usam --fluxo nem parâmetros de ajuste")
-    if not args.aplicar and not args.medir_gop and any(chosen) and not all(chosen):
-        parser.error("para uma prévia, use --fluxo com o ajuste escolhido. Para o menu, use --aplicar")
-    if args.voltar is not None:
-        args.voltar = args.voltar.expanduser().resolve()
+        parser.error("--experimental-gop requires --stream with --gop alone, or --restore")
+    if args.measure_gop and (args.stream is None or timing or other):
+        parser.error("use --measure-gop with --stream and no settings")
+    chosen = (args.stream is not None, timing or other)
+    if (args.query or args.restore is not None) and any(chosen):
+        parser.error("omit --stream and settings when using --query or --restore")
+    if not args.apply and not args.measure_gop and any(chosen) and not all(chosen):
+        parser.error("for a preview, supply --stream and a setting. For the menu, use --apply")
+    if args.restore is not None:
+        args.restore = args.restore.expanduser().resolve()
     args.sdk = args.sdk.expanduser().resolve()
     return args
+
+
+@dataclass(frozen=True)
+class CameraProfile:
+    ip: str
+    name: str = ""
+    password: str | None = field(default=None, repr=False)
+
+
+def parse_profile(fields):
+    """Validate each JSON object before duplicate keys can overwrite a credential."""
+    values = dict(fields)
+    if len(fields) != 3 or set(values) != {"name", "ip", "password"}:
+        raise ValueError
+    if not all(isinstance(v, str) and v.strip() and v.isprintable() for v in values.values()):
+        raise ValueError
+    ipaddress.IPv4Address(values["ip"])
+    return CameraProfile(**values)
+
+
+def load_profiles(path):
+    """Use the complete camera list or fall back to manual entry without exposing credentials."""
+    try:
+        if not path.is_file():
+            return []
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+        key, _, value = text.partition("=")
+        if key.strip() != "CAMERAS":
+            raise ValueError
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] == "'":
+            value = value[1:-1]
+        profiles = json.loads(value, object_pairs_hook=parse_profile)
+        if not isinstance(profiles, list) or not all(isinstance(p, CameraProfile) for p in profiles):
+            raise ValueError
+        return profiles
+    except (OSError, ValueError, RecursionError):
+        warn("Could not read the CAMERAS list in .env. Enter the camera details manually.")
+        return []
+
+
+def select_camera(ip):
+    if ip is not None:
+        return CameraProfile(str(ip))
+    profiles = load_profiles(ENV_FILE)
+    if profiles:
+        heading("Choose a camera")
+        choices = {str(i): profile for i, profile in enumerate(profiles, 1)}
+        table([(profile.name, profile.ip) for profile in profiles], numbered=True, keep_last=True)
+        print("  " + menu_key("M", len(profiles)) + "  Enter IP and password manually")
+        while True:
+            choice = input(prompt_text("Camera")).strip().upper()
+            if not choice or choice == "0":
+                return None
+            if choice == "M":
+                break
+            if choice in choices:
+                return choices[choice]
+            warn("Enter a listed number or M for manual entry.")
+    try:
+        return CameraProfile(str(ipaddress.IPv4Address(input("Camera IPv4 address > ").strip())))
+    except ValueError:
+        raise CameraError("Invalid IPv4 address.") from None
 
 
 def local_password(host, confirm):
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        password = getpass.getpass(f"Senha local de admin em {host} (oculta) > ")
+        password = getpass.getpass(f"Local admin password for {host} (hidden) > ")
         if not password:
             return None
         if "\0" in password:
-            raise Falha("Senha com caractere nulo. Nenhum login enviado.")
+            raise CameraError("The password contains a null character. No login attempted.")
         if password != password.strip() or not password.isprintable():
-            print("A senha tem espaços nas extremidades ou caracteres não imprimíveis.")
-            if (
-                input(
-                    "Para manter a senha exatamente como digitada, digite MANTER ou Enter para sair > "
-                ).strip()
-                != "MANTER"
+            warn("The password contains leading or trailing spaces or nonprinting characters.")
+            if input(prompt_text("Type KEEP to use the password exactly as entered")).strip() not in (
+                "KEEP",
+                "MANTER",
             ):
                 return None
-        if confirm and password != getpass.getpass("Repita a senha local (oculta) > "):
-            raise Falha("As duas entradas são diferentes. Nenhum login enviado.")
+        if confirm and password != getpass.getpass("Repeat the local password (hidden) > "):
+            raise CameraError("The passwords differ. No login attempted.")
         return password
 
 
 def main():
     args = arguments()
     if sys.platform != "linux" or platform.machine() not in ("x86_64", "amd64"):
-        raise Falha("Esta versão requer Linux x86-64.")
-    if not args.somente_sdk and not shutil.which("ffprobe"):
-        raise Falha("Instale ffprobe (pacote ffmpeg).")
+        raise CameraError("This version requires Linux x86-64.")
+    if not args.sdk_only and not shutil.which("ffprobe"):
+        raise CameraError("Install ffprobe from the ffmpeg package.")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if args.ip is None:
-        try:
-            args.ip = ipaddress.IPv4Address(input("IP da C1C, H3c ou H8c > ").strip())
-        except ValueError:
-            raise Falha("IPv4 inválido.") from None
-    host = str(args.ip)
+    show_mode(args)
+    profile = select_camera(args.ip)
+    if profile is None:
+        print("Canceled.")
+        return 0
+    host = profile.ip
     orig_dir = Path.cwd()
-    mode = "confirmação obrigatória" if args.aplicar or args.voltar else "somente leitura"
-    print(f"EZVIZ Codec 2.10 | C1C, H3c e H8c | {mode}", flush=True)
+    heading("Camera details")
+    if profile.name:
+        detail("Name", profile.name)
+    detail("IP address", host)
+    sys.stdout.flush()
     with tempfile.TemporaryDirectory(prefix="ezviz-hc-") as temp:
         folder = Path(temp).resolve()
         unpack(args.sdk, folder)
@@ -2853,28 +3159,28 @@ def main():
         sdk = None
         try:
             sdk = SDK(folder)
-            password = local_password(host, args.conferir_senha)
+            password = profile.password
+            if password is None or args.check_password:
+                password = local_password(host, args.check_password)
             if not password:
-                print("Cancelado.")
+                print("Canceled.")
                 return 0
             camera = Camera(host, 80, "admin", password)
             sdk.open(host, password)
             try:
-                camera.start(sdk, args.sem_onvif)
+                camera.start(sdk, args.no_onvif)
             except (MissingDeviceInfo, NoOnvif) as exc:
-                if not args.consultar:
+                if not args.query:
                     raise
                 print(exc)
-                print("Consulta parcial do canal 1. Não foi possível validar a identidade para ajustes.")
+                print("Partial report for channel 1. Cannot verify device identity for changes.")
                 describe(sdk.read())
                 return 2
-            return operate(sdk, camera, orig_dir, args)
+            return operate(sdk, camera, orig_dir / "backups", args)
         except BaseException:
             if sdk and sdk.attempted:
-                mode = "--somente-sdk " if args.somente_sdk else ""
-                print(
-                    f"Houve tentativa de gravação. Confira o estado com {mode}--consultar antes de prosseguir."
-                )
+                mode = "--sdk-only " if args.sdk_only else ""
+                print(f"A write was attempted. Check the camera with {mode}--query before continuing.")
             raise
         finally:
             if sdk:
@@ -2886,13 +3192,13 @@ if __name__ == "__main__":
     try:
         status = main()
     except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
-        print("Operação interrompida. Use um terminal interativo.")
+        warn("Operation interrupted. Use an interactive terminal.")
         status = 1
-    except Falha as exc:
-        print(exc)
+    except CameraError as exc:
+        print(styled("Error", "1;31"), " | ", wrapped(str(exc), indent=10))
         status = 2
     except Exception as exc:  # noqa: BLE001
-        # Não revelar a URI autenticada ou a resposta da câmera.
-        print("Falha local ou resposta inválida.", type(exc).__name__)
+        # Never disclose the authenticated URI or the camera response.
+        print(styled("Error", "1;31"), " | ", "Local failure or invalid response.", type(exc).__name__)
         status = 3
     sys.exit(status)
