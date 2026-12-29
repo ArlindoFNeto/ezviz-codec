@@ -350,7 +350,9 @@ Changing FPS or GOP preserves codec, bitrate, VBR or CBR mode, image quality set
 
 The script cancels if the identity, capabilities or current SDK block change during confirmation. It also checks for changes to the RTSP formats and any ONVIF profiles used in that run.
 
-The script then reads the SDK configuration. Outside SDK-only mode it also probes both RTSP streams again. A successful change requires all unrelated SDK fields and the other stream to remain unchanged. Both RTSP sizes must stay the same unless the selected action changes resolution.
+When the SDK identified the camera at login, the script rechecks the model, firmware and device identifier before each post-write channel read. A mismatch stops verification immediately. If the identity cannot be read, the script can use the remaining verification attempt. A persistent failure or a mismatch leaves the write unconfirmed (exit status 5). The script never repeats the write or rolls it back automatically. Check the device with `--query` before taking further action. Use `--sdk-only --query` in SDK-only mode.
+
+Outside SDK-only mode the script also probes both RTSP streams again. A successful change requires all unrelated SDK fields and the other stream to remain unchanged. Both RTSP sizes must stay the same unless the selected action changes resolution. When only ONVIF could identify the device at login, the script retains its profile checks before the write and SDK and RTSP verification afterward. That path cannot independently confirm the native identity.
 
 - **Resolution** — `Resolution confirmed by SDK and RTSP` means that the SDK returned the exact proposed block and RTSP showed the expected dimensions with both codecs and the other stream preserved.
 - **SDK-only GOP** — `GOP confirmed by SDK` confirms the full SDK readback. RTSP is skipped.
@@ -370,7 +372,7 @@ Restore reads only the settings identified by the backup and applies them to a f
 
 Restore checks the IP, model, firmware, channel and camera identifier when available. For resolution, bitrate, FPS and GOP restores, all bytes outside the selected fields must still match the backup. For a codec restore, a later codec change on the other stream is allowed. If other settings have changed, review them with `--query` and select the desired value directly. Backups from version 2.1 are supported. Backups from version 2.0 and the original model-specific scripts restore codecs. Legacy backups without a stream label belong to the substream.
 
-Keep backups private. They contain network and device metadata and the compression block. The script never saves passwords in backups. The JSON field names and stream identifiers retain their original spelling for compatibility. The included `.gitignore` excludes `.env`, generated backups, SDK archives and native libraries.
+Keep backups private. They contain network and device metadata and the compression block. The script never saves passwords in backups. The JSON field names and stream identifiers retain their original spelling for compatibility. Keep `.env`, backups, SDK archives and native libraries out of version control.
 
 ## Command reference
 
@@ -403,7 +405,7 @@ The CLI and prompts are in English. Existing commands still work with `--consult
 
 ## Device observations and testing
 
-Run the CLI regression tests with `python -m unittest discover -s tests -v`. They simulate the SDK and video streams locally without contacting a camera.
+The local regression suite simulates the SDK, ONVIF and video streams without contacting a physical camera or loading the proprietary SDK. It checks both streams, byte preservation, backups, credentials and post-write identity on Linux x86-64 with Python 3.10 through 3.14. The test harness is maintained separately from the distributed script.
 
 ### C1C read-only results
 
