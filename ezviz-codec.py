@@ -488,8 +488,12 @@ class Camera:
         self.onvif = aux
         return aux
 
+    def native_identity_matches(self, sdk):
+        """Recheck the SDK identity only when it was available at login."""
+        return not self.native or sdk.device_info() == (self.model, self.firmware, self.identity)
+
     def unchanged(self, sdk):
-        if self.native and sdk.device_info() != (self.model, self.firmware, self.identity):
+        if not self.native_identity_matches(sdk):
             return False
         aux = self.onvif if self.native else self
         if aux is None:
@@ -2305,7 +2309,7 @@ def verify_sdk_gop(sdk, camera, before, after, flow, timing, err):
     for delay in (3, 6):
         time.sleep(delay)
         try:
-            if not camera.unchanged(sdk):
+            if not camera.native_identity_matches(sdk):
                 print("The camera identity changed during verification.")
                 break
             current = sdk.read()
@@ -2336,7 +2340,16 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False, timin
     current = streams = None
     for wait in (3, 6):
         time.sleep(wait)
-        current = None
+        current = streams = None
+        # A resolution change may alter ONVIF profiles. Only the native
+        # identity is invariant across SET and each fresh channel read.
+        try:
+            if not camera.native_identity_matches(sdk):
+                print("The camera identity changed during verification.")
+                break
+        except CameraError:
+            print("Could not recheck the camera identity via the SDK.")
+            continue
         try:
             current = sdk.read()
             describe(current)
@@ -2410,7 +2423,7 @@ def verify(sdk, camera, before, after, original, flow, err, is_rate=False, timin
         print("No change observed after the SDK error.")
     else:
         print("Could not verify the change with all other settings preserved.")
-    warn("Do not repeat the write. Check with --query.")
+    warn("Change unconfirmed. Do not repeat the write. Check with --query.")
     return 5
 
 
